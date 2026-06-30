@@ -1,0 +1,120 @@
+terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+
+  # Décommente quand tu as un bucket S3 pour le state
+  # backend "s3" {
+  #   bucket = "aaah-terraform-state"
+  #   key    = "poc/terraform.tfstate"
+  #   region = "eu-west-1"
+  # }
+}
+
+provider "aws" {
+  region = var.aws_region
+
+  default_tags {
+    tags = {
+      Project     = "AAAH"
+      Environment = var.environment
+      ManagedBy   = "Terraform"
+      Owner       = "Smartovate"
+    }
+  }
+}
+
+# ─────────────────────────────────────────
+# MODULE VPC
+# ─────────────────────────────────────────
+module "vpc" {
+  source = "./modules/vpc"
+
+  project_name       = var.project_name
+  environment        = var.environment
+  vpc_cidr           = var.vpc_cidr
+  availability_zones = var.availability_zones
+  public_subnets     = var.public_subnets
+  private_subnets    = var.private_subnets
+}
+
+# ─────────────────────────────────────────
+# MODULE IAM
+# ─────────────────────────────────────────
+module "iam" {
+  source = "./modules/iam"
+
+  project_name = var.project_name
+  environment  = var.environment
+  aws_region   = var.aws_region
+  account_id   = data.aws_caller_identity.current.account_id
+}
+
+# ─────────────────────────────────────────
+# MODULE EC2 (Launch Template)
+# ─────────────────────────────────────────
+module "ec2" {
+  source = "./modules/ec2"
+
+  project_name              = var.project_name
+  environment               = var.environment
+  aws_region                = var.aws_region
+  instance_type             = var.ec2_instance_type
+  ec2_security_group_id     = module.vpc.ec2_security_group_id
+  ec2_instance_profile_name = module.iam.ec2_instance_profile_name
+}
+
+# ─────────────────────────────────────────
+# MODULE ASG (Auto Scaling Group + ALB)
+# ─────────────────────────────────────────
+module "asg" {
+  source = "./modules/asg"
+
+  project_name             = var.project_name
+  environment              = var.environment
+  vpc_id                   = module.vpc.vpc_id
+  public_subnet_ids        = module.vpc.public_subnet_ids
+  launch_template_id       = module.ec2.launch_template_id
+  launch_template_version  = module.ec2.launch_template_latest_version
+  min_size                 = var.asg_min_size
+  max_size                 = var.asg_max_size
+  desired_capacity         = var.asg_desired_capacity
+}
+
+
+
+# ============================================
+# Module SNS
+# ============================================
+module "sns" {
+  source = "./modules/sns"
+
+  project_name = var.project_name
+  alert_email  = var.alert_email
+}
+
+# ============================================
+# Module CloudWatch
+# ============================================
+module "cloudwatch" {
+  source = "./modules/cloudwatch"
+
+  project_name            = var.project_name
+  sns_topic_arn           = module.sns.topic_arn
+  asg_name                = module.asg.asg_name
+  alb_arn_suffix          = module.asg.alb_arn_suffix
+  target_group_arn_suffix = module.asg.target_group_arn_suffix
+}
+
+
+
+# ─────────────────────────────────────────
+# DATA SOURCES
+# ─────────────────────────────────────────
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}

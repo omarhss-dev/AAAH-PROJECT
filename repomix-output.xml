@@ -1,0 +1,1995 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+terraform/
+  modules/
+    asg/
+      main.tf
+      outputs.tf
+      variables.tf
+    cloudwatch/
+      main.tf
+      outputs.tf
+      variables.tf
+    ec2/
+      main.tf
+      outputs.tf
+      user_data.sh.tpl
+      variables.tf
+    iam/
+      main.tf
+      outputs.tf
+      variables.tf
+    sns/
+      main.tf
+      outputs.tf
+      variables.tf
+    vpc/
+      main.tf
+      outputs.tf
+      variables.tf
+  main.tf
+  outputs.tf
+  terraform.tfvars
+  variables.tf
+.directory
+.gitignore
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="terraform/modules/asg/main.tf">
+# ═══════════════════════════════════════════════════════
+# MODULE ASG — AAAH Project
+# Crée :
+#   - Application Load Balancer (health checks → détection Service Down)
+#   - Target Group
+#   - Auto Scaling Group (cible du Scale Out)
+# ═══════════════════════════════════════════════════════
+
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+}
+
+# ─────────────────────────────────────────
+# SECURITY GROUP — ALB
+# ─────────────────────────────────────────
+resource "aws_security_group" "alb" {
+  name        = "${local.name_prefix}-alb-sg"
+  description = "Security group pour lApplication Load Balancer"
+  vpc_id      = var.vpc_id
+
+  ingress {
+    description = "HTTP depuis internet"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-alb-sg"
+  }
+}
+
+# ─────────────────────────────────────────
+# APPLICATION LOAD BALANCER
+# ─────────────────────────────────────────
+resource "aws_lb" "app" {
+  name               = "${local.name_prefix}-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb.id]
+  subnets            = var.public_subnet_ids
+
+  enable_deletion_protection = false  # OK pour un PoC, jamais en prod
+
+  tags = {
+    Name = "${local.name_prefix}-alb"
+  }
+}
+
+# ─────────────────────────────────────────
+# TARGET GROUP — health check /health
+# C'est CE health check qui déclenche l'alarme
+# "Service Down" (cas d'usage 2)
+# ─────────────────────────────────────────
+resource "aws_lb_target_group" "app" {
+  name     = "${local.name_prefix}-tg"
+  port     = 8000
+  protocol = "HTTP"
+  vpc_id   = var.vpc_id
+
+  health_check {
+    enabled             = true
+    path                = "/health"
+    protocol            = "HTTP"
+    healthy_threshold   = 2
+    unhealthy_threshold = 2   # 2 échecs consécutifs → unhealthy
+    timeout             = 5
+    interval            = 15  # vérifie toutes les 15s
+    matcher             = "200"
+  }
+
+  deregistration_delay = 30  # accélère le PoC (défaut 300s)
+
+  tags = {
+    Name = "${local.name_prefix}-tg"
+  }
+}
+
+resource "aws_lb_listener" "app" {
+  load_balancer_arn = aws_lb.app.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app.arn
+  }
+}
+
+# ─────────────────────────────────────────
+# AUTO SCALING GROUP
+# ─────────────────────────────────────────
+resource "aws_autoscaling_group" "app" {
+  name                = "${local.name_prefix}-asg"
+  vpc_zone_identifier = var.public_subnet_ids
+  target_group_arns   = [aws_lb_target_group.app.arn]
+  health_check_type    = "ELB"  # Utilise le health check ALB, pas juste EC2 status
+  health_check_grace_period = 60
+
+  min_size         = var.min_size
+  max_size         = var.max_size
+  desired_capacity = var.desired_capacity
+
+  launch_template {
+    id      = var.launch_template_id
+    version = var.launch_template_version
+  }
+
+  # IMPORTANT pour l'agent : permet d'identifier
+  # facilement les instances appartenant à cet ASG
+  tag {
+    key                 = "Name"
+    value               = "${local.name_prefix}-asg-instance"
+    propagate_at_launch = true
+  }
+
+  tag {
+    key                 = "Project"
+    value               = var.project_name
+    propagate_at_launch = true  # Requis pour les conditions IAM (ResourceTag)
+  }
+
+  # Politique de mise à jour : remplace les instances une à une
+  instance_refresh {
+    strategy = "Rolling"
+    preferences {
+      min_healthy_percentage = 50
+    }
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# ─────────────────────────────────────────
+# SCALING POLICIES
+# Note : l'agent IA appelle directement
+# SetDesiredCapacity via Boto3 (action ciblée),
+# mais on garde une policy de scaling standard
+# comme filet de sécurité / fallback natif AWS.
+# ─────────────────────────────────────────
+resource "aws_autoscaling_policy" "scale_out" {
+  name                   = "${local.name_prefix}-scale-out"
+  scaling_adjustment     = 1
+  adjustment_type        = "ChangeInCapacity"
+  cooldown               = 300
+  autoscaling_group_name = aws_autoscaling_group.app.name
+}
+
+resource "aws_autoscaling_policy" "scale_in" {
+  name                   = "${local.name_prefix}-scale-in"
+  scaling_adjustment     = -1
+  adjustment_type        = "ChangeInCapacity"
+  cooldown               = 300
+  autoscaling_group_name = aws_autoscaling_group.app.name
+}
+</file>
+
+<file path="terraform/modules/asg/outputs.tf">
+output "asg_name" {
+  description = "Nom de l'Auto Scaling Group"
+  value       = aws_autoscaling_group.app.name
+}
+
+output "asg_arn" {
+  description = "ARN de l'Auto Scaling Group"
+  value       = aws_autoscaling_group.app.arn
+}
+
+output "alb_dns_name" {
+  description = "DNS name de l'ALB — pour tester l'app dans le navigateur"
+  value       = aws_lb.app.dns_name
+}
+
+output "target_group_arn" {
+  description = "ARN du Target Group — utilisé par les alarmes CloudWatch"
+  value       = aws_lb_target_group.app.arn
+}
+
+output "alb_arn_suffix" {
+  description = "Suffixe ARN de l'ALB — requis pour les métriques CloudWatch ALB"
+  value       = aws_lb.app.arn_suffix
+}
+
+output "target_group_arn_suffix" {
+  description = "Suffixe ARN du Target Group — requis pour les métriques CloudWatch"
+  value       = aws_lb_target_group.app.arn_suffix
+}
+</file>
+
+<file path="terraform/modules/asg/variables.tf">
+variable "project_name" {
+  type = string
+}
+
+variable "environment" {
+  type = string
+}
+
+variable "vpc_id" {
+  description = "ID du VPC (depuis le module VPC)"
+  type        = string
+}
+
+variable "public_subnet_ids" {
+  description = "IDs des subnets publics (depuis le module VPC)"
+  type        = list(string)
+}
+
+variable "launch_template_id" {
+  description = "ID du Launch Template (depuis le module EC2)"
+  type        = string
+}
+
+variable "launch_template_version" {
+  description = "Version du Launch Template à utiliser"
+  type        = string
+  default     = "$Latest"
+}
+
+variable "min_size" {
+  description = "Nombre minimum d'instances dans l'ASG"
+  type        = number
+  default     = 1
+}
+
+variable "max_size" {
+  description = "Nombre maximum d'instances dans l'ASG"
+  type        = number
+  default     = 4
+}
+
+variable "desired_capacity" {
+  description = "Nombre d'instances souhaité au démarrage"
+  type        = number
+  default     = 2
+}
+</file>
+
+<file path="terraform/modules/cloudwatch/main.tf">
+# ============================================
+# Module CloudWatch — AAAH
+# 3 alarmes = 3 cas d'usage du cahier des charges
+# ============================================
+
+# --------------------------------------------
+# Alarme 1 : CPU High → Cas Scale Out
+# --------------------------------------------
+resource "aws_cloudwatch_metric_alarm" "cpu_high" {
+  alarm_name          = "${var.project_name}-cpu-high"
+  alarm_description   = "CPU > 80% pendant 5 min — declenche Scale Out"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 5          # 5 periodes de 60s = 5 minutes
+  threshold           = 80
+  treat_missing_data  = "notBreaching"
+
+  metric_query {
+    id          = "cpu"
+    return_data = true
+
+    metric {
+      metric_name = "CPUUtilization"
+      namespace   = "AWS/EC2"
+      period      = 60
+      stat        = "Average"
+
+      dimensions = {
+        AutoScalingGroupName = var.asg_name
+      }
+    }
+  }
+
+  alarm_actions = [var.sns_topic_arn]
+  ok_actions    = [var.sns_topic_arn]
+
+  tags = {
+    Name    = "${var.project_name}-cpu-high"
+    Project = var.project_name
+    UseCase = "scale-out"
+  }
+}
+
+# --------------------------------------------
+# Alarme 2 : Service Down → Cas Restart SSM
+# --------------------------------------------
+resource "aws_cloudwatch_metric_alarm" "service_down" {
+  alarm_name          = "${var.project_name}-service-down"
+  alarm_description   = "UnHealthyHostCount >= 1 pendant 2 min — declenche Restart SSM"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 2          # 2 periodes de 60s = 2 minutes
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+
+  metric_query {
+    id          = "unhealthy"
+    return_data = true
+
+    metric {
+      metric_name = "UnHealthyHostCount"
+      namespace   = "AWS/ApplicationELB"
+      period      = 60
+      stat        = "Average"
+
+      dimensions = {
+        LoadBalancer = var.alb_arn_suffix
+        TargetGroup  = var.target_group_arn_suffix
+      }
+    }
+  }
+
+  alarm_actions = [var.sns_topic_arn]
+  ok_actions    = [var.sns_topic_arn]
+
+  tags = {
+    Name    = "${var.project_name}-service-down"
+    Project = var.project_name
+    UseCase = "restart-ssm"
+  }
+}
+
+# --------------------------------------------
+# Alarme 3 : High Error Rate → Cas Rollback
+# Metric Math : (5xx / total requests) * 100
+# --------------------------------------------
+resource "aws_cloudwatch_metric_alarm" "high_error_rate" {
+  alarm_name          = "${var.project_name}-high-error-rate"
+  alarm_description   = "Taux d'erreur 5xx > 5% — declenche Rollback"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2          # 2 periodes de 60s = 2 minutes
+  threshold           = 5
+  treat_missing_data  = "notBreaching"
+
+  # Metric 1 : compteur de 5xx
+  metric_query {
+    id          = "errors"
+    return_data = false
+
+    metric {
+      metric_name = "HTTPCode_Target_5XX_Count"
+      namespace   = "AWS/ApplicationELB"
+      period      = 60
+      stat        = "Sum"
+
+      dimensions = {
+        LoadBalancer = var.alb_arn_suffix
+      }
+    }
+  }
+
+  # Metric 2 : total des requetes
+  metric_query {
+    id          = "requests"
+    return_data = false
+
+    metric {
+      metric_name = "RequestCount"
+      namespace   = "AWS/ApplicationELB"
+      period      = 60
+      stat        = "Sum"
+
+      dimensions = {
+        LoadBalancer = var.alb_arn_suffix
+      }
+    }
+  }
+
+  # Metric Math : taux d'erreur en pourcentage
+  # IF(requests > 0, errors/requests * 100, 0) evite division par zero
+  metric_query {
+    id          = "error_rate"
+    expression  = "IF(requests > 0, (errors / requests) * 100, 0)"
+    label       = "Error Rate (%)"
+    return_data = true
+  }
+
+  alarm_actions = [var.sns_topic_arn]
+  ok_actions    = [var.sns_topic_arn]
+
+  tags = {
+    Name    = "${var.project_name}-high-error-rate"
+    Project = var.project_name
+    UseCase = "rollback"
+  }
+}
+</file>
+
+<file path="terraform/modules/cloudwatch/outputs.tf">
+output "alarm_cpu_high_arn" {
+  description = "ARN de l'alarme CPU High"
+  value       = aws_cloudwatch_metric_alarm.cpu_high.arn
+}
+
+output "alarm_service_down_arn" {
+  description = "ARN de l'alarme Service Down"
+  value       = aws_cloudwatch_metric_alarm.service_down.arn
+}
+
+output "alarm_high_error_rate_arn" {
+  description = "ARN de l'alarme High Error Rate"
+  value       = aws_cloudwatch_metric_alarm.high_error_rate.arn
+}
+</file>
+
+<file path="terraform/modules/cloudwatch/variables.tf">
+variable "project_name" {
+  description = "Nom du projet (prefix des ressources)"
+  type        = string
+}
+
+variable "sns_topic_arn" {
+  description = "ARN du topic SNS pour les notifications d'alarme"
+  type        = string
+}
+
+variable "asg_name" {
+  description = "Nom de l'Auto Scaling Group (pour la dimension CPUUtilization)"
+  type        = string
+}
+
+variable "alb_arn_suffix" {
+  description = "Suffix ARN de l'ALB "
+  type        = string
+}
+
+variable "target_group_arn_suffix" {
+  description = "Suffix ARN du Target Group (format: targetgroup/nom/id)"
+  type        = string
+}
+</file>
+
+<file path="terraform/modules/ec2/main.tf">
+# ═══════════════════════════════════════════════════════
+# MODULE EC2 — AAAH Project
+# Crée un Launch Template réutilisé par l'Auto Scaling Group.
+# On ne crée PAS d'instance EC2 "standalone" ici : tout passe
+# par l'ASG (module suivant) pour rester cohérent avec le
+# cas d'usage "CPU High → Scale Out".
+# ═══════════════════════════════════════════════════════
+
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+}
+
+# ─────────────────────────────────────────
+# AMI — Amazon Linux 2023 (dernière version, x86_64)
+# ─────────────────────────────────────────
+data "aws_ami" "amazon_linux_2023" {
+  most_recent = true
+  owners      = ["amazon"]
+
+  filter {
+    name   = "name"
+    values = ["al2023-ami-*-x86_64"]
+  }
+
+  filter {
+    name   = "virtualization-type"
+    values = ["hvm"]
+  }
+}
+
+# ─────────────────────────────────────────
+# USER DATA — Bootstrap de l'instance
+# Installe : CloudWatch Agent, SSM Agent (déjà présent sur AL2023),
+# une fausse "app" web minimale pour simuler le service à surveiller
+# ─────────────────────────────────────────
+locals {
+  user_data = base64encode(templatefile("${path.module}/user_data.sh.tpl", {
+    project_name = var.project_name
+    environment  = var.environment
+    aws_region   = var.aws_region
+  }))
+}
+
+# ─────────────────────────────────────────
+# LAUNCH TEMPLATE
+# ─────────────────────────────────────────
+resource "aws_launch_template" "app" {
+  name_prefix   = "${local.name_prefix}-lt-"
+  image_id      = data.aws_ami.amazon_linux_2023.id
+  instance_type = var.instance_type
+  key_name      = var.key_name != "" ? var.key_name : null
+
+  vpc_security_group_ids = [var.ec2_security_group_id]
+
+  iam_instance_profile {
+    name = var.ec2_instance_profile_name
+  }
+
+  # Métadonnées IMDSv2 obligatoire (bonne pratique sécurité)
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 2
+  }
+
+  monitoring {
+    enabled = true  # Active les métriques CloudWatch détaillées (1 min)
+  }
+
+  user_data = local.user_data
+
+  tag_specifications {
+    resource_type = "instance"
+
+    tags = {
+      Name    = "${local.name_prefix}-app-instance"
+      Project = var.project_name
+    }
+  }
+
+  tag_specifications {
+    resource_type = "volume"
+
+    tags = {
+      Name = "${local.name_prefix}-app-volume"
+    }
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-launch-template"
+  }
+}
+</file>
+
+<file path="terraform/modules/ec2/outputs.tf">
+output "launch_template_id" {
+  description = "ID du Launch Template"
+  value       = aws_launch_template.app.id
+}
+
+output "launch_template_latest_version" {
+  description = "Dernière version du Launch Template"
+  value       = aws_launch_template.app.latest_version
+}
+
+output "ami_id" {
+  description = "ID de l'AMI utilisée"
+  value       = data.aws_ami.amazon_linux_2023.id
+}
+</file>
+
+<file path="terraform/modules/ec2/user_data.sh.tpl">
+#!/bin/bash
+# ═══════════════════════════════════════════════════════
+# Bootstrap script — AAAH PoC
+# - Installe CloudWatch Agent
+# - Lance une app web minimale (simule le service surveillé)
+# - Configure le endpoint /health pour les health checks
+# ═══════════════════════════════════════════════════════
+set -euo pipefail
+
+# ─────────────────────────────────────────
+# CloudWatch Agent (métriques mémoire/disque,
+# CPU est déjà natif via EC2 sans agent)
+# ─────────────────────────────────────────
+dnf install -y amazon-cloudwatch-agent
+
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json << 'EOF'
+{
+  "metrics": {
+    "namespace": "${project_name}/EC2",
+    "metrics_collected": {
+      "mem": { "measurement": ["mem_used_percent"] },
+      "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/aaah-app/app.log",
+            "log_group_name": "/aaah/${environment}/app",
+            "log_stream_name": "{instance_id}"
+          }
+        ]
+      }
+    }
+  }
+}
+EOF
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+# ─────────────────────────────────────────
+# App web minimale (Python http.server)
+# Simule le service que l'agent va surveiller/réparer
+# ─────────────────────────────────────────
+mkdir -p /var/log/aaah-app
+mkdir -p /opt/aaah-app
+
+cat > /opt/aaah-app/app.py << 'PYEOF'
+import http.server
+import socketserver
+import logging
+import random
+import time
+
+logging.basicConfig(
+    filename="/var/log/aaah-app/app.log",
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"OK")
+            logging.info("Health check OK")
+        else:
+            # Simule occasionnellement une erreur 500
+            # (utile pour tester le cas "High Error Rate")
+            if random.random() < 0.01:
+                self.send_response(500)
+                self.end_headers()
+                logging.error("Internal Server Error simulated")
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"AAAH App Running")
+                logging.info("Request served 200")
+
+    def log_message(self, format, *args):
+        pass  # Désactive le log stdout par défaut
+
+with socketserver.TCPServer(("0.0.0.0", 8000), Handler) as httpd:
+    httpd.serve_forever()
+PYEOF
+
+# ─────────────────────────────────────────
+# Service systemd — pour pouvoir faire
+# "systemctl restart aaah-app" via SSM (cas Service Down)
+# ─────────────────────────────────────────
+cat > /etc/systemd/system/aaah-app.service << 'EOF'
+[Unit]
+Description=AAAH PoC Demo App
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/aaah-app/app.py
+Restart=always
+RestartSec=3
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable aaah-app.service
+systemctl start aaah-app.service
+
+echo "AAAH bootstrap terminé — app démarrée sur :8000"
+</file>
+
+<file path="terraform/modules/ec2/variables.tf">
+variable "project_name" {
+  type = string
+}
+
+variable "environment" {
+  type = string
+}
+
+variable "aws_region" {
+  type = string
+}
+
+variable "instance_type" {
+  description = "Type d'instance EC2"
+  type        = string
+  default     = "t3.medium"
+}
+
+variable "key_name" {
+  description = "Nom de la Key Pair SSH (optionnel — SSM est préféré, laisser vide)"
+  type        = string
+  default     = ""
+}
+
+variable "ec2_security_group_id" {
+  description = "ID du Security Group EC2 (depuis le module VPC)"
+  type        = string
+}
+
+variable "ec2_instance_profile_name" {
+  description = "Nom de l'Instance Profile IAM (depuis le module IAM)"
+  type        = string
+}
+</file>
+
+<file path="terraform/modules/iam/main.tf">
+# ═══════════════════════════════════════════════════════
+# MODULE IAM — AAAH Project
+# Principe : Moindre Privilège strict
+# Crée :
+#   - Rôle Lambda (Agent IA)
+#   - Rôle EC2 (SSM Agent + CloudWatch Agent)
+#   - Instance Profile EC2
+# ═══════════════════════════════════════════════════════
+
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+}
+
+# ═══════════════════════════════════════════════════════
+# RÔLE LAMBDA — Agent IA (Orchestrateur)
+# ═══════════════════════════════════════════════════════
+
+# Trust Policy : seul Lambda peut assumer ce rôle
+data "aws_iam_policy_document" "lambda_assume_role" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "lambda_aiops" {
+  name               = "${local.name_prefix}-lambda-aiops-role"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume_role.json
+  description        = "Role IAM pour le Lambda Agent IAPoC AAAH"
+
+  tags = {
+    Name = "${local.name_prefix}-lambda-aiops-role"
+  }
+}
+
+# ─────────────────────────────────────────
+# POLICY 1 — AWS Bedrock (Claude 3 uniquement)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "bedrock_access" {
+  statement {
+    sid    = "BedrockInvokeModel"
+    effect = "Allow"
+
+    actions = [
+      "bedrock:InvokeModel",
+      "bedrock:InvokeModelWithResponseStream"
+    ]
+
+    # Restreint aux modèles Claude 3 uniquement
+    resources = [
+      "arn:aws:bedrock:${var.aws_region}::foundation-model/anthropic.claude-3-sonnet-20240229-v1:0",
+      "arn:aws:bedrock:${var.aws_region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0"
+    ]
+  }
+}
+
+resource "aws_iam_policy" "bedrock_access" {
+  name        = "${local.name_prefix}-bedrock-access"
+  description = "Acces Bedrock restreint aux modeles Claude 3"
+  policy      = data.aws_iam_policy_document.bedrock_access.json
+}
+
+# ─────────────────────────────────────────
+# POLICY 2 — CloudWatch Logs (écriture Lambda + lecture métriques)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "cloudwatch_access" {
+  # Écriture des logs Lambda
+  statement {
+    sid    = "LambdaLogging"
+    effect = "Allow"
+
+    actions = [
+      "logs:CreateLogGroup",
+      "logs:CreateLogStream",
+      "logs:PutLogEvents"
+    ]
+
+    resources = [
+      "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:/aws/lambda/${local.name_prefix}-*"
+    ]
+  }
+
+  # Lecture des logs CloudWatch pour le diagnostic RCA
+  statement {
+    sid    = "CloudWatchLogsRead"
+    effect = "Allow"
+
+    actions = [
+      "logs:GetLogEvents",
+      "logs:FilterLogEvents",
+      "logs:DescribeLogGroups",
+      "logs:DescribeLogStreams"
+    ]
+
+    resources = [
+      "arn:aws:logs:${var.aws_region}:${var.account_id}:log-group:*"
+    ]
+  }
+
+  # Lecture des métriques CloudWatch (vérification post-action)
+  statement {
+    sid    = "CloudWatchMetricsRead"
+    effect = "Allow"
+
+    actions = [
+      "cloudwatch:GetMetricData",
+      "cloudwatch:GetMetricStatistics",
+      "cloudwatch:DescribeAlarms",
+      "cloudwatch:SetAlarmState"  # Pour reset l'alarme après remédiation
+    ]
+
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_policy" "cloudwatch_access" {
+  name        = "${local.name_prefix}-cloudwatch-access"
+  description = "Accès CloudWatch pour lecture logs/métriques et écriture logs Lambda"
+  policy      = data.aws_iam_policy_document.cloudwatch_access.json
+}
+
+# ─────────────────────────────────────────
+# POLICY 3 — SSM (exécution de commandes sur EC2)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "ssm_access" {
+  statement {
+    sid    = "SSMRunCommand"
+    effect = "Allow"
+
+    actions = [
+      "ssm:SendCommand",
+      "ssm:GetCommandInvocation",
+      "ssm:ListCommandInvocations",
+      "ssm:DescribeInstanceInformation"
+    ]
+
+    # Restreint aux instances taggées avec le projet
+    resources = [
+      "arn:aws:ec2:${var.aws_region}:${var.account_id}:instance/*",
+      "arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript",
+      "arn:aws:ssm:${var.aws_region}:${var.account_id}:document/${local.name_prefix}-*"
+    ]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/Project"
+      values   = [var.project_name]
+    }
+  }
+}
+
+resource "aws_iam_policy" "ssm_access" {
+  name        = "${local.name_prefix}-ssm-access"
+  description = "Acces SSM Run Command restreint aux instances du projet"
+  policy      = data.aws_iam_policy_document.ssm_access.json
+}
+
+# ─────────────────────────────────────────
+# POLICY 4 — DynamoDB (Cooldown Lock)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "dynamodb_access" {
+  statement {
+    sid    = "DynamoDBCooldownLock"
+    effect = "Allow"
+
+    actions = [
+      "dynamodb:PutItem",
+      "dynamodb:GetItem",
+      "dynamodb:DeleteItem",
+      "dynamodb:UpdateItem"
+    ]
+
+    # Restreint à la table de cooldown uniquement
+    resources = [
+      "arn:aws:dynamodb:${var.aws_region}:${var.account_id}:table/${local.name_prefix}-cooldown-locks"
+    ]
+  }
+}
+
+resource "aws_iam_policy" "dynamodb_access" {
+  name        = "${local.name_prefix}-dynamodb-access"
+  description = "Acces DynamoDB restreint a la table cooldownlocks"
+  policy      = data.aws_iam_policy_document.dynamodb_access.json
+}
+
+# ─────────────────────────────────────────
+# POLICY 5 — Auto Scaling (Scale Out uniquement)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "autoscaling_access" {
+  statement {
+    sid    = "ASGScaleOut"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:SetDesiredCapacity",
+      "autoscaling:DescribeAutoScalingGroups",
+      "autoscaling:DescribeScalingActivities"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "autoscaling:ResourceTag/Project"
+      values   = [var.project_name]
+    }
+  }
+}
+
+resource "aws_iam_policy" "autoscaling_access" {
+  name        = "${local.name_prefix}-autoscaling-access"
+  description = "Accès ASG — Scale Out uniquement sur les ASG du projet"
+  policy      = data.aws_iam_policy_document.autoscaling_access.json
+}
+
+# ─────────────────────────────────────────
+# POLICY 6 — Secrets Manager (webhooks Slack, token Jira)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "secrets_access" {
+  statement {
+    sid    = "SecretsManagerRead"
+    effect = "Allow"
+
+    actions = [
+      "secretsmanager:GetSecretValue"
+    ]
+
+    resources = [
+      "arn:aws:secretsmanager:${var.aws_region}:${var.account_id}:secret:${local.name_prefix}/*"
+    ]
+  }
+}
+
+resource "aws_iam_policy" "secrets_access" {
+  name        = "${local.name_prefix}-secrets-access"
+  description = "Lecture Secrets Manager — uniquement les secrets du projet"
+  policy      = data.aws_iam_policy_document.secrets_access.json
+}
+
+# ─────────────────────────────────────────
+# POLICY 7 — EC2 Read (metadata instances)
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "ec2_read" {
+  statement {
+    sid    = "EC2DescribeInstances"
+    effect = "Allow"
+
+    actions = [
+      "ec2:DescribeInstances",
+      "ec2:DescribeInstanceStatus"
+    ]
+
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_policy" "ec2_read" {
+  name        = "${local.name_prefix}-ec2-read"
+  description = "Lecture metadata EC2 DescribeInstances uniquement"
+  policy      = data.aws_iam_policy_document.ec2_read.json
+}
+
+# ─────────────────────────────────────────
+# ATTACHEMENT DES POLICIES AU RÔLE LAMBDA
+# ─────────────────────────────────────────
+resource "aws_iam_role_policy_attachment" "lambda_bedrock" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.bedrock_access.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_cloudwatch" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.cloudwatch_access.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_ssm" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.ssm_access.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_dynamodb" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.dynamodb_access.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_autoscaling" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.autoscaling_access.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_secrets" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.secrets_access.arn
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_ec2_read" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.ec2_read.arn
+}
+
+# VPC Access pour Lambda (si déployée dans le VPC)
+resource "aws_iam_role_policy_attachment" "lambda_vpc_access" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+}
+
+# ═══════════════════════════════════════════════════════
+# RÔLE EC2 — SSM Agent + CloudWatch Agent
+# ═══════════════════════════════════════════════════════
+
+data "aws_iam_policy_document" "ec2_assume_role" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ec2_ssm" {
+  name               = "${local.name_prefix}-ec2-ssm-role"
+  assume_role_policy = data.aws_iam_policy_document.ec2_assume_role.json
+  description        = "Role EC2 SSM Agent and CloudWatch Agent"
+
+  tags = {
+    Name = "${local.name_prefix}-ec2-ssm-role"
+  }
+}
+
+# Managed policies AWS pour SSM et CloudWatch Agent
+resource "aws_iam_role_policy_attachment" "ec2_ssm_core" {
+  role       = aws_iam_role.ec2_ssm.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_role_policy_attachment" "ec2_cloudwatch_agent" {
+  role       = aws_iam_role.ec2_ssm.name
+  policy_arn = "arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy"
+}
+
+# Instance Profile (nécessaire pour attacher un rôle à EC2)
+resource "aws_iam_instance_profile" "ec2_ssm" {
+  name = "${local.name_prefix}-ec2-instance-profile"
+  role = aws_iam_role.ec2_ssm.name
+
+  tags = {
+    Name = "${local.name_prefix}-ec2-instance-profile"
+  }
+}
+</file>
+
+<file path="terraform/modules/iam/outputs.tf">
+output "lambda_role_arn" {
+  description = "ARN du rôle IAM pour Lambda (Agent IA)"
+  value       = aws_iam_role.lambda_aiops.arn
+}
+
+output "lambda_role_name" {
+  description = "Nom du rôle IAM pour Lambda"
+  value       = aws_iam_role.lambda_aiops.name
+}
+
+output "ec2_role_arn" {
+  description = "ARN du rôle IAM pour EC2"
+  value       = aws_iam_role.ec2_ssm.arn
+}
+
+output "ec2_role_name" {
+  description = "Nom du rôle IAM pour EC2"
+  value       = aws_iam_role.ec2_ssm.name
+}
+
+output "ec2_instance_profile_name" {
+  description = "Nom du Instance Profile EC2"
+  value       = aws_iam_instance_profile.ec2_ssm.name
+}
+
+output "ec2_instance_profile_arn" {
+  description = "ARN du Instance Profile EC2"
+  value       = aws_iam_instance_profile.ec2_ssm.arn
+}
+</file>
+
+<file path="terraform/modules/iam/variables.tf">
+variable "project_name" {
+  type = string
+}
+
+variable "environment" {
+  type = string
+}
+
+variable "aws_region" {
+  type = string
+}
+
+variable "account_id" {
+  type        = string
+  description = "AWS Account ID (récupéré via data.aws_caller_identity)"
+}
+</file>
+
+<file path="terraform/modules/sns/main.tf">
+# ============================================
+# Module SNS — AAAH
+# Topic d'alertes + subscription email
+# ============================================
+
+resource "aws_sns_topic" "alerts" {
+  name = "${var.project_name}-alerts"
+
+  tags = {
+    Name    = "${var.project_name}-alerts"
+    Project = var.project_name
+  }
+}
+
+# Subscription email — pour valider visuellement les alertes
+# avant que Lambda ne prenne le relais
+
+resource "aws_sns_topic_subscription" "email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+# Policy SNS : autorise CloudWatch à publier sur le topic
+
+
+resource "aws_sns_topic_policy" "alerts" {
+  arn = aws_sns_topic.alerts.arn
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AllowCloudWatchPublish"
+        Effect = "Allow"
+        Principal = {
+          Service = "cloudwatch.amazonaws.com"
+        }
+        Action   = "SNS:Publish"
+        Resource = aws_sns_topic.alerts.arn
+      }
+    ]
+  })
+}
+</file>
+
+<file path="terraform/modules/sns/outputs.tf">
+output "topic_arn" {
+  description = "ARN du topic SNS d'alertes"
+  value       = aws_sns_topic.alerts.arn
+}
+
+output "topic_name" {
+  description = "Nom du topic SNS"
+  value       = aws_sns_topic.alerts.name
+}
+</file>
+
+<file path="terraform/modules/sns/variables.tf">
+variable "project_name" {
+  description = "Nom du projet (prefix des ressources)"
+  type        = string
+}
+
+
+
+variable "alert_email" {
+  description = "Adresse email pour recevoir les alertes SNS"
+  type        = string
+}
+</file>
+
+<file path="terraform/modules/vpc/main.tf">
+# ═══════════════════════════════════════════════════════
+# MODULE VPC — AAAH Project
+# Crée : VPC, Subnets publics/privés, IGW, NAT Gateway,
+#         Route Tables, Security Groups de base
+# ═══════════════════════════════════════════════════════
+
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+}
+
+# ─────────────────────────────────────────
+# VPC PRINCIPAL
+# ─────────────────────────────────────────
+resource "aws_vpc" "main" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_hostnames = true  # Requis pour SSM et Bedrock endpoints
+  enable_dns_support   = true
+
+  tags = {
+    Name = "${local.name_prefix}-vpc"
+  }
+}
+
+# ─────────────────────────────────────────
+# INTERNET GATEWAY (accès internet subnets publics)
+# ─────────────────────────────────────────
+resource "aws_internet_gateway" "main" {
+  vpc_id = aws_vpc.main.id
+
+  tags = {
+    Name = "${local.name_prefix}-igw"
+  }
+}
+
+# ─────────────────────────────────────────
+# SUBNETS PUBLICS (EC2, Auto Scaling Group)
+# ─────────────────────────────────────────
+resource "aws_subnet" "public" {
+  count = length(var.public_subnets)
+
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = var.public_subnets[count.index]
+  availability_zone       = var.availability_zones[count.index]
+  map_public_ip_on_launch = true  # Les EC2 reçoivent une IP publique
+
+  tags = {
+    Name = "${local.name_prefix}-public-subnet-${count.index + 1}"
+    Type = "public"
+  }
+}
+
+# ─────────────────────────────────────────
+# SUBNETS PRIVÉS (RDS)
+# ─────────────────────────────────────────
+resource "aws_subnet" "private" {
+  count = length(var.private_subnets)
+
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = var.private_subnets[count.index]
+  availability_zone = var.availability_zones[count.index]
+
+  tags = {
+    Name = "${local.name_prefix}-private-subnet-${count.index + 1}"
+    Type = "private"
+  }
+}
+
+# ─────────────────────────────────────────
+# ELASTIC IP pour NAT Gateway
+# ─────────────────────────────────────────
+resource "aws_eip" "nat" {
+  domain = "vpc"
+
+  tags = {
+    Name = "${local.name_prefix}-nat-eip"
+  }
+
+  depends_on = [aws_internet_gateway.main]
+}
+
+# ─────────────────────────────────────────
+# NAT GATEWAY (permet aux subnets privés
+# d'accéder à internet sans être exposés)
+# ─────────────────────────────────────────
+resource "aws_nat_gateway" "main" {
+  allocation_id = aws_eip.nat.id
+  subnet_id     = aws_subnet.public[0].id  # NAT Gateway dans le premier subnet public
+
+  tags = {
+    Name = "${local.name_prefix}-nat-gw"
+  }
+
+  depends_on = [aws_internet_gateway.main]
+}
+
+# ─────────────────────────────────────────
+# ROUTE TABLE — Subnets Publics
+# ─────────────────────────────────────────
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.main.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.main.id
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-public-rt"
+  }
+}
+
+resource "aws_route_table_association" "public" {
+  count = length(aws_subnet.public)
+
+  subnet_id      = aws_subnet.public[count.index].id
+  route_table_id = aws_route_table.public.id
+}
+
+# ─────────────────────────────────────────
+# ROUTE TABLE — Subnets Privés
+# ─────────────────────────────────────────
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.main.id
+
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.main.id
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-private-rt"
+  }
+}
+
+resource "aws_route_table_association" "private" {
+  count = length(aws_subnet.private)
+
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private.id
+}
+
+# ─────────────────────────────────────────
+# SECURITY GROUP — EC2 Instances
+# ─────────────────────────────────────────
+resource "aws_security_group" "ec2" {
+  name        = "${local.name_prefix}-ec2-sg"
+  description = "Security group pour les instances EC2 du PoC AAAH"
+  vpc_id      = aws_vpc.main.id
+
+  # HTTP entrant depuis n'importe où (simulation app web)
+  ingress {
+    description = "HTTP"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # HTTPS entrant
+  ingress {
+    description = "HTTPS"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # Port app (ex: FastAPI sur 8000)
+  ingress {
+    description = "App port"
+    from_port   = 8000
+    to_port     = 8000
+    protocol    = "tcp"
+    cidr_blocks = [var.vpc_cidr]
+  }
+
+  # Tout le trafic sortant autorisé
+  # (nécessaire pour SSM Agent, CloudWatch Agent, Bedrock)
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-ec2-sg"
+  }
+}
+
+# ─────────────────────────────────────────
+# SECURITY GROUP — RDS
+# ─────────────────────────────────────────
+resource "aws_security_group" "rds" {
+  name        = "${local.name_prefix}-rds-sg"
+  description = "Security group pour RDS  acces uniquement depuis EC2"
+  vpc_id      = aws_vpc.main.id
+
+  # MySQL/Aurora — uniquement depuis le SG EC2
+  ingress {
+    description     = "MySQL from EC2"
+    from_port       = 3306
+    to_port         = 3306
+    protocol        = "tcp"
+    security_groups = [aws_security_group.ec2.id]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-rds-sg"
+  }
+}
+
+# ─────────────────────────────────────────
+# SECURITY GROUP — Lambda
+# ─────────────────────────────────────────
+resource "aws_security_group" "lambda" {
+  name        = "${local.name_prefix}-lambda-sg"
+  description = "Security group pour Lambda Agent IA"
+  vpc_id      = aws_vpc.main.id
+
+  # Lambda n'a pas besoin d'ingress
+  # Elle initie uniquement des appels sortants
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${local.name_prefix}-lambda-sg"
+  }
+}
+</file>
+
+<file path="terraform/modules/vpc/outputs.tf">
+output "vpc_id" {
+  description = "ID du VPC"
+  value       = aws_vpc.main.id
+}
+
+output "public_subnet_ids" {
+  description = "IDs des subnets publics"
+  value       = aws_subnet.public[*].id
+}
+
+output "private_subnet_ids" {
+  description = "IDs des subnets privés"
+  value       = aws_subnet.private[*].id
+}
+
+output "ec2_security_group_id" {
+  description = "ID du Security Group EC2"
+  value       = aws_security_group.ec2.id
+}
+
+output "rds_security_group_id" {
+  description = "ID du Security Group RDS"
+  value       = aws_security_group.rds.id
+}
+
+output "lambda_security_group_id" {
+  description = "ID du Security Group Lambda"
+  value       = aws_security_group.lambda.id
+}
+</file>
+
+<file path="terraform/modules/vpc/variables.tf">
+variable "project_name" {
+  type = string
+}
+
+variable "environment" {
+  type = string
+}
+
+variable "vpc_cidr" {
+  type = string
+}
+
+variable "availability_zones" {
+  type = list(string)
+}
+
+variable "public_subnets" {
+  type = list(string)
+}
+
+variable "private_subnets" {
+  type = list(string)
+}
+</file>
+
+<file path="terraform/main.tf">
+terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+
+  # Décommente quand tu as un bucket S3 pour le state
+  # backend "s3" {
+  #   bucket = "aaah-terraform-state"
+  #   key    = "poc/terraform.tfstate"
+  #   region = "eu-west-1"
+  # }
+}
+
+provider "aws" {
+  region = var.aws_region
+
+  default_tags {
+    tags = {
+      Project     = "AAAH"
+      Environment = var.environment
+      ManagedBy   = "Terraform"
+      Owner       = "Smartovate"
+    }
+  }
+}
+
+# ─────────────────────────────────────────
+# MODULE VPC
+# ─────────────────────────────────────────
+module "vpc" {
+  source = "./modules/vpc"
+
+  project_name       = var.project_name
+  environment        = var.environment
+  vpc_cidr           = var.vpc_cidr
+  availability_zones = var.availability_zones
+  public_subnets     = var.public_subnets
+  private_subnets    = var.private_subnets
+}
+
+# ─────────────────────────────────────────
+# MODULE IAM
+# ─────────────────────────────────────────
+module "iam" {
+  source = "./modules/iam"
+
+  project_name = var.project_name
+  environment  = var.environment
+  aws_region   = var.aws_region
+  account_id   = data.aws_caller_identity.current.account_id
+}
+
+# ─────────────────────────────────────────
+# MODULE EC2 (Launch Template)
+# ─────────────────────────────────────────
+module "ec2" {
+  source = "./modules/ec2"
+
+  project_name              = var.project_name
+  environment               = var.environment
+  aws_region                = var.aws_region
+  instance_type             = var.ec2_instance_type
+  ec2_security_group_id     = module.vpc.ec2_security_group_id
+  ec2_instance_profile_name = module.iam.ec2_instance_profile_name
+}
+
+# ─────────────────────────────────────────
+# MODULE ASG (Auto Scaling Group + ALB)
+# ─────────────────────────────────────────
+module "asg" {
+  source = "./modules/asg"
+
+  project_name             = var.project_name
+  environment              = var.environment
+  vpc_id                   = module.vpc.vpc_id
+  public_subnet_ids        = module.vpc.public_subnet_ids
+  launch_template_id       = module.ec2.launch_template_id
+  launch_template_version  = module.ec2.launch_template_latest_version
+  min_size                 = var.asg_min_size
+  max_size                 = var.asg_max_size
+  desired_capacity         = var.asg_desired_capacity
+}
+
+
+
+# ============================================
+# Module SNS
+# ============================================
+module "sns" {
+  source = "./modules/sns"
+
+  project_name = var.project_name
+  alert_email  = var.alert_email
+}
+
+# ============================================
+# Module CloudWatch
+# ============================================
+module "cloudwatch" {
+  source = "./modules/cloudwatch"
+
+  project_name            = var.project_name
+  sns_topic_arn           = module.sns.topic_arn
+  asg_name                = module.asg.asg_name
+  alb_arn_suffix          = module.asg.alb_arn_suffix
+  target_group_arn_suffix = module.asg.target_group_arn_suffix
+}
+
+
+
+# ─────────────────────────────────────────
+# DATA SOURCES
+# ─────────────────────────────────────────
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+</file>
+
+<file path="terraform/outputs.tf">
+output "vpc_id" {
+  description = "ID du VPC créé"
+  value       = module.vpc.vpc_id
+}
+
+output "public_subnet_ids" {
+  description = "IDs des subnets publics"
+  value       = module.vpc.public_subnet_ids
+}
+
+output "private_subnet_ids" {
+  description = "IDs des subnets privés"
+  value       = module.vpc.private_subnet_ids
+}
+
+output "lambda_role_arn" {
+  description = "ARN du rôle IAM pour Lambda (Agent IA)"
+  value       = module.iam.lambda_role_arn
+}
+
+output "lambda_role_name" {
+  description = "Nom du rôle IAM pour Lambda"
+  value       = module.iam.lambda_role_name
+}
+
+output "ec2_instance_profile_name" {
+  description = "Nom du Instance Profile pour EC2 (SSM)"
+  value       = module.iam.ec2_instance_profile_name
+}
+
+output "alb_dns_name" {
+  description = "DNS name de l'ALB — pour tester l'app dans le navigateur"
+  value       = module.asg.alb_dns_name
+}
+
+output "asg_name" {
+  description = "Nom de l'Auto Scaling Group"
+  value       = module.asg.asg_name
+}
+
+output "target_group_arn_suffix" {
+  description = "Suffixe ARN du Target Group (requis pour les alarmes CloudWatch ALB)"
+  value       = module.asg.target_group_arn_suffix
+}
+
+output "alb_arn_suffix" {
+  description = "Suffixe ARN de l'ALB (requis pour les alarmes CloudWatch ALB)"
+  value       = module.asg.alb_arn_suffix
+}
+
+# SNS
+output "sns_topic_arn" {
+  description = "ARN du topic SNS d'alertes"
+  value       = module.sns.topic_arn
+}
+
+# CloudWatch Alarms
+output "alarm_cpu_high_arn" {
+  description = "ARN alarme CPU High"
+  value       = module.cloudwatch.alarm_cpu_high_arn
+}
+
+output "alarm_service_down_arn" {
+  description = "ARN alarme Service Down"
+  value       = module.cloudwatch.alarm_service_down_arn
+}
+
+output "alarm_high_error_rate_arn" {
+  description = "ARN alarme High Error Rate"
+  value       = module.cloudwatch.alarm_high_error_rate_arn
+}
+</file>
+
+<file path="terraform/terraform.tfvars">
+# ─────────────────────────────────────────
+# Valeurs du PoC AAAH — Smartovate 2026
+# Ne jamais committer ce fichier avec des
+# secrets (Access Keys, tokens, etc.)
+# ─────────────────────────────────────────
+
+aws_region   = "eu-west-1"
+project_name = "aaah"
+environment  = "poc"
+
+vpc_cidr           = "10.0.0.0/16"
+availability_zones = ["eu-west-1a", "eu-west-1b"]
+public_subnets     = ["10.0.1.0/24", "10.0.2.0/24"]
+private_subnets    = ["10.0.10.0/24", "10.0.11.0/24"]
+
+alert_email = "omarhass75@gmail.com"
+</file>
+
+<file path="terraform/variables.tf">
+variable "aws_region" {
+  description = "AWS region pour le déploiement"
+  type        = string
+  default     = "eu-west-1"
+}
+
+variable "project_name" {
+  description = "Nom du projet (utilisé pour le nommage des ressources)"
+  type        = string
+  default     = "aaah"
+}
+
+variable "environment" {
+  description = "Environnement de déploiement"
+  type        = string
+  default     = "poc"
+
+  validation {
+    condition     = contains(["poc", "dev", "staging", "prod"], var.environment)
+    error_message = "L'environnement doit être poc, dev, staging ou prod."
+  }
+}
+
+variable "vpc_cidr" {
+  description = "CIDR block du VPC principal"
+  type        = string
+  default     = "10.0.0.0/16"
+}
+
+variable "availability_zones" {
+  description = "Liste des AZ à utiliser"
+  type        = list(string)
+  default     = ["eu-west-1a", "eu-west-1b"]
+}
+
+variable "public_subnets" {
+  description = "CIDR des subnets publics (EC2, ALB)"
+  type        = list(string)
+  default     = ["10.0.1.0/24", "10.0.2.0/24"]
+}
+
+variable "private_subnets" {
+  description = "CIDR des subnets privés (RDS)"
+  type        = list(string)
+  default     = ["10.0.10.0/24", "10.0.11.0/24"]
+}
+
+# ─────────────────────────────────────────
+# EC2 / ASG
+# ─────────────────────────────────────────
+variable "ec2_instance_type" {
+  description = "Type d'instance EC2 pour l'ASG"
+  type        = string
+  default     = "t3.medium"
+}
+
+variable "asg_min_size" {
+  description = "Taille minimum de l'ASG"
+  type        = number
+  default     = 1
+}
+
+variable "asg_max_size" {
+  description = "Taille maximum de l'ASG"
+  type        = number
+  default     = 4
+}
+
+variable "asg_desired_capacity" {
+  description = "Capacité désirée initiale de l'ASG"
+  type        = number
+  default     = 2
+}
+
+variable "alert_email" {
+  description = "Adresse email pour les alertes SNS (confirmation requise)"
+  type        = string
+}
+</file>
+
+<file path=".directory">
+[Desktop Entry]
+Icon=folder-brown
+</file>
+
+<file path=".gitignore">
+# Terraform
+.terraform/
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.backup
+*.tfvars.local
+crash.log
+override.tf
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.env
+venv/
+.venv/
+
+# AWS
+.aws/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Lambda ZIP
+*.zip
+</file>
+
+<file path="README.md">
+# AAAH — AWS AIOps Autonomous Healer
+**PoC SMARTOVATE LTD · Juin–Juillet 2026**
+
+Agent DevOps autonome pour infrastructure auto-réparatrice sur AWS.
+
+---
+
+## Stack technique
+- **IaC** : Terraform 1.6+
+- **Agent IA** : Python 3.11 · LangChain · Boto3
+- **LLM** : AWS Bedrock (Claude 3 Sonnet)
+- **Monitoring** : CloudWatch · CloudTrail
+- **Remédiation** : SSM Run Command · Auto Scaling API
+- **Notification** : Slack Webhook · Jira API
+
+## Prérequis
+
+```bash
+terraform --version   # >= 1.6.0
+aws --version         # >= 2.0
+python --version      # >= 3.11
+```
+
+## Déploiement
+
+```bash
+# 1. Configurer AWS CLI
+aws configure
+
+# 2. Activer Bedrock (console AWS → Bedrock → Model access → Claude 3)
+
+# 3. Déployer l'infrastructure
+cd terraform
+terraform init
+terraform plan
+terraform apply
+
+# 4. Vérifier les outputs
+terraform output
+```
+
+## Modules Terraform
+
+| Module | Description | Statut |
+|--------|-------------|--------|
+| vpc | VPC, Subnets, IGW, NAT, SGs | ✅ |
+| iam | Rôles Lambda + EC2, Policies | ✅ |
+| ec2 | Instances + Auto Scaling Group | 🔄 Semaine 2 |
+| rds | Base de données MySQL | 🔄 Semaine 2 |
+| sns | Topic alertes AIOps | 🔄 Semaine 2 |
+| cloudwatch | Alarmes CPU + Error Rate | 🔄 Semaine 2 |
+| dynamodb | Table cooldown-locks | 🔄 Semaine 2 |
+| lambda | Fonction orchestrateur | 🔄 Semaine 3 |
+
+## Cas d'usage implémentés
+
+- [ ] **CPU High** → Scale Out Auto Scaling Group
+- [ ] **Service Down** → Restart via SSM
+- [ ] **High Error Rate** → Rollback déploiement
+
+## Structure du projet
+
+```
+aaah-project/
+├── terraform/
+│   ├── main.tf
+│   ├── variables.tf
+│   ├── outputs.tf
+│   ├── terraform.tfvars
+│   └── modules/
+│       ├── vpc/
+│       ├── iam/
+│       ├── ec2/
+│       ├── asg/
+│       ├── rds/
+│       ├── cloudwatch/
+│       ├── lambda/
+│       ├── dynamodb/
+│       └── sns/
+├── agent/
+│   ├── core/
+│   ├── remediation/
+│   └── notification/
+└── docs/
+```
+</file>
+
+</files>
