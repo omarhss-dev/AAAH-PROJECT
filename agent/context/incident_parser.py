@@ -2,6 +2,7 @@
 Parsing des événements SNS provenant de CloudWatch Alarms
 """
 import logging
+import json
 from agent.config import ASG_NAME, ALARM_TO_ACTION
 
 logger = logging.getLogger(__name__)

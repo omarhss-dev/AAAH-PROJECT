@@ -7,6 +7,14 @@ import os
 AWS_REGION = os.getenv("AWS_REGION", "eu-west-1")
 PROJECT_NAME = os.getenv("PROJECT_NAME", "aaah")
 ENVIRONMENT = os.getenv("ENVIRONMENT", "poc")
+ASG_NAME = os.getenv("ASG_NAME", "aaah-poc-asg")
+
+
+ALARM_TO_ACTION = {
+    f"{PROJECT_NAME}-cpu-high": "scale-out",
+    f"{PROJECT_NAME}-service-down": "restart-ssm",
+    f"{PROJECT_NAME}-high-error-rate": "rollback",
+}
 
 # DynamoDB
 DYNAMODB_TABLE_NAME = f"{PROJECT_NAME}-{ENVIRONMENT}-cooldown-locks"
@@ -25,8 +33,6 @@ BEDROCK_MODEL_ID = os.getenv(
 )
 BEDROCK_MAX_TOKENS = int(os.getenv("BEDROCK_MAX_TOKENS", "2000"))
 
-# ASG
-ASG_NAME = os.getenv("ASG_NAME", "aaah-poc-asg")
 
 # Whitelist stricte des actions autorisées
 ALLOWED_ACTIONS = [
