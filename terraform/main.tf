@@ -112,7 +112,33 @@ module "cloudwatch" {
 }
 
 
+# ============================================
+# Module DynamoDB (Cooldown Lock)
+# ============================================
+module "dynamodb" {
+  source       = "./modules/dynamodb"
+  project_name = var.project_name
+  environment  = var.environment
+  sns_topic_arn = module.sns.topic_arn
+}
 
+# ============================================
+# Module Lambda (Agent IA)
+# ============================================
+module "lambda" {
+  source             = "./modules/lambda"
+  project_name       = var.project_name
+  environment        = var.environment
+  aws_region         = var.aws_region
+  agent_source_dir   = "${path.module}/../agent"
+  lambda_role_arn    = module.iam.lambda_role_arn
+  sns_topic_arn      = module.sns.topic_arn
+  asg_name           = module.asg.asg_name
+  alb_arn_suffix     = module.asg.alb_arn_suffix
+  tg_arn_suffix      = module.asg.target_group_arn_suffix
+  dynamodb_table_name = module.dynamodb.table_name
+  bedrock_model_id   = "anthropic.claude-3-sonnet-20240229-v1:0"
+}
 # ─────────────────────────────────────────
 # DATA SOURCES
 # ─────────────────────────────────────────

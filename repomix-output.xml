@@ -40,6 +40,31 @@ The content is organized as follows:
 </file_summary>
 
 <directory_structure>
+agent/
+  ai/
+    __init__.py
+    bedrock_client.py
+    prompts.py
+  context/
+    __init__.py
+    cloudwatch_collector.py
+    incident_parser.py
+  cooldown/
+    __init__.py
+    lock_manager.py
+  notification/
+    __init__.py
+    jira_notifier.py
+    slack_notifier.py
+  remediation/
+    __init__.py
+    action_executor.py
+    restart_service.py
+    rollback.py
+    scale_out.py
+  __init__.py
+  config.py
+  lambda_handler.py
 terraform/
   modules/
     asg/
@@ -50,12 +75,20 @@ terraform/
       main.tf
       outputs.tf
       variables.tf
+    dynamodb/
+      main.tf
+      outputs.tf
+      variables.tf
     ec2/
       main.tf
       outputs.tf
       user_data.sh.tpl
       variables.tf
     iam/
+      main.tf
+      outputs.tf
+      variables.tf
+    lambda/
       main.tf
       outputs.tf
       variables.tf
@@ -71,13 +104,1938 @@ terraform/
   outputs.tf
   terraform.tfvars
   variables.tf
-.directory
 .gitignore
 README.md
 </directory_structure>
 
 <files>
 This section contains the contents of the repository's files.
+
+<file path="agent/ai/__init__.py">
+
+</file>
+
+<file path="agent/ai/bedrock_client.py">
+"""
+Client Bedrock — Appel Claude 3 pour le diagnostic RCA
+Utilise l'API native Bedrock (pas LangChain pour le PoC — moins de dépendances).
+"""
+import json
+import logging
+import boto3
+from botocore.exceptions import ClientError
+from agent.config import BEDROCK_MODEL_ID, BEDROCK_MAX_TOKENS, AWS_REGION
+from agent.ai.prompts import SYSTEM_PROMPT, build_diagnostic_prompt
+
+logger = logging.getLogger(__name__)
+
+
+class BedrockClient:
+    def __init__(
+        self,
+        model_id: str = BEDROCK_MODEL_ID,
+        max_tokens: int = BEDROCK_MAX_TOKENS,
+        region: str = AWS_REGION
+    ):
+        self.model_id = model_id
+        self.max_tokens = max_tokens
+        self.client = boto3.client(
+            service_name="bedrock-runtime",
+            region_name=region
+        )
+
+    def analyze_incident(
+        self,
+        incident: dict,
+        context: dict
+    ) -> dict:
+        """
+        Appelle Claude 3 pour analyser l'incident et retourne
+        le diagnostic structuré.
+
+        Returns:
+            dict: Diagnostic avec clés:
+                - root_cause_category: str
+                - recommended_action: str
+                - confidence: float
+                - reasoning: str
+                - key_evidence: list[str]
+                - affected_instances: list[str]
+                - raw_response: str (pour debug)
+        """
+        user_prompt = build_diagnostic_prompt(incident, context)
+
+        logger.info(f"Calling Bedrock ({self.model_id})...")
+        logger.debug(f"User prompt length: {len(user_prompt)} chars")
+
+        try:
+            response = self.client.invoke_model(
+                modelId=self.model_id,
+                contentType="application/json",
+                accept="application/json",
+                body=json.dumps({
+                    "anthropic_version": "bedrock-2023-05-31",
+                    "max_tokens": self.max_tokens,
+                    "system": SYSTEM_PROMPT,
+                    "messages": [
+                        {"role": "user", "content": user_prompt}
+                    ]
+                })
+            )
+
+            # Parser la réponse
+            response_body = json.loads(response["body"].read())
+            raw_text = response_body["content"][0]["text"]
+
+            logger.info(f"Bedrock raw response: {raw_text[:500]}")
+
+            # Extraire le JSON de la réponse
+            diagnostic = self._parse_response(raw_text)
+            diagnostic["raw_response"] = raw_text
+
+            logger.info(
+                f"Diagnostic: category={diagnostic['root_cause_category']}, "
+                f"action={diagnostic['recommended_action']}, "
+                f"confidence={diagnostic['confidence']}"
+            )
+
+            return diagnostic
+
+        except ClientError as e:
+            logger.error(f"Bedrock API error: {e}")
+            return {
+                "root_cause_category": "unknown",
+                "recommended_action": "no_action",
+                "confidence": 0.0,
+                "reasoning": f"Bedrock API error: {str(e)}",
+                "key_evidence": [],
+                "affected_instances": [],
+                "raw_response": "",
+                "error": True
+            }
+        except Exception as e:
+            logger.error(f"Unexpected error calling Bedrock: {e}")
+            return {
+                "root_cause_category": "unknown",
+                "recommended_action": "no_action",
+                "confidence": 0.0,
+                "reasoning": f"Unexpected error: {str(e)}",
+                "key_evidence": [],
+                "affected_instances": [],
+                "raw_response": "",
+                "error": True
+            }
+
+    def _parse_response(self, raw_text: str) -> dict:
+        """
+        Parse la réponse Claude 3 pour extraire le JSON.
+        Gère les cas où le modèle ajoute du markdown autour du JSON.
+        """
+        # Tentative 1: JSON direct
+        try:
+            return json.loads(raw_text)
+        except json.JSONDecodeError:
+            pass
+
+        # Tentative 2: Extraire JSON depuis du markdown ```json ... ```
+        if "```json" in raw_text:
+            start = raw_text.index("```json") + 7
+            end = raw_text.index("```", start)
+            try:
+                return json.loads(raw_text[start:end].strip())
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+        # Tentative 3: Trouver le premier { et dernier }
+        if "{" in raw_text and "}" in raw_text:
+            start = raw_text.index("{")
+            end = raw_text.rindex("}") + 1
+            try:
+                return json.loads(raw_text[start:end])
+            except json.JSONDecodeError:
+                pass
+
+        # Échec du parsing
+        logger.error(f"Failed to parse Bedrock response as JSON: {raw_text[:200]}")
+        return {
+            "root_cause_category": "unknown",
+            "recommended_action": "no_action",
+            "confidence": 0.0,
+            "reasoning": f"Failed to parse AI response as JSON. Raw: {raw_text[:200]}",
+            "key_evidence": [],
+            "affected_instances": [],
+            "parse_error": True
+        }
+</file>
+
+<file path="agent/ai/prompts.py">
+"""
+Templates de prompts pour Claude 3 — Diagnostic RCA
+Le prompt est STRUCTURÉ pour forcer une sortie JSON exploitable.
+L'IA ne DECIDE PAS de l'action — elle DIAGNOSTIQUE uniquement.
+"""
+
+SYSTEM_PROMPT = """You are an AWS AIOps diagnostic agent for the AAAH project.
+Your SOLE role is to perform Root Cause Analysis (RCA) on infrastructure incidents.
+
+STRICT RULES:
+1. You MUST respond ONLY with valid JSON — no markdown, no explanation outside JSON.
+2. You MUST classify the incident into exactly one of these categories:
+   - "cpu_overload": Sustained high CPU utilization on ASG instances.
+   - "service_crash": Application process stopped responding (unhealthy hosts).
+   - "application_error": High 5xx error rate from the application.
+   - "unknown": Insufficient data to determine root cause.
+3. You MUST NOT suggest any action outside these three:
+   - "scale_out": Add capacity to the Auto Scaling Group.
+   - "restart_service": Restart the application via SSM on unhealthy instances.
+   - "rollback_deployment": Trigger a deployment rollback.
+   - "no_action": Do not remediate (false positive, transient, or insufficient data).
+4. You MUST provide a confidence score between 0.0 and 1.0.
+5. Keep your analysis concise — max 200 words for the reasoning field.
+
+OUTPUT FORMAT (JSON only):
+{
+  "root_cause_category": "<one of: cpu_overload, service_crash, application_error, unknown>",
+  "recommended_action": "<one of: scale_out, restart_service, rollback_deployment, no_action>",
+  "confidence": 0.0-1.0,
+  "reasoning": "<brief explanation>",
+  "key_evidence": ["<evidence point 1>", "<evidence point 2>"],
+  "affected_instances": ["<instance-id-1>", "..."]
+}"""
+
+
+def build_diagnostic_prompt(incident: dict, context: dict) -> str:
+    """
+    Construit le prompt utilisateur avec le contexte collecté.
+    """
+    # Formater les métriques CPU
+    cpu_section = ""
+    if context.get("cpu_metrics"):
+        cpu_lines = [
+            f"  - {m['timestamp']}: avg={m['average_cpu']}%, max={m['max_cpu']}%"
+            for m in context["cpu_metrics"][-10:]  # 10 derniers points
+        ]
+        cpu_section = f"""CPU Metrics (last 15 min):
+{chr(10).join(cpu_lines)}"""
+
+    # Formater les métriques ALB
+    alb_section = ""
+    if context.get("alb_metrics"):
+        m = context["alb_metrics"]
+        alb_section = f"""ALB Metrics:
+  - Total requests: {m['total_requests']}
+  - 5xx errors: {m['5xx_count']}
+  - Error rate: {m['error_rate']}%"""
+
+    # Formater l'historique unhealthy
+    unhealthy_section = ""
+    if context.get("unhealthy_history"):
+        lines = [
+            f"  - {h['timestamp']}: {h['unhealthy_hosts']} unhealthy host(s)"
+            for h in context["unhealthy_history"]
+        ]
+        unhealthy_section = f"""Unhealthy Host History:
+{chr(10).join(lines)}"""
+
+    # Formater les instances
+    instances_section = ""
+    if context.get("instances"):
+        lines = [
+            f"  - {i['instance_id']}: state={i['state']}, type={i['type']}, ip={i['private_ip']}"
+            for i in context["instances"]
+        ]
+        instances_section = f"""ASG Instances:
+{chr(10).join(lines)}"""
+
+    # Formater les logs (dernières lignes utiles)
+    logs_section = ""
+    if context.get("app_logs"):
+        # Prendre les 20 dernières lignes, ignorer les health checks OK
+        relevant_logs = [
+            line for line in context["app_logs"][-30:]
+            if "Health check OK" not in line or "ERROR" in line or "WARN" in line
+        ][-20:]
+        if relevant_logs:
+            logs_section = f"""Application Logs (recent, filtered):
+{chr(10).join('  ' + line for line in relevant_logs)}"""
+        else:
+            logs_section = "Application Logs: No errors found in recent logs."
+
+    prompt = f"""INCIDENT DETECTED:
+  Alarm: {incident.get('alarm_name', 'unknown')}
+  State: {incident.get('old_state', '?')} → {incident.get('state', '?')}
+  Time: {incident.get('timestamp', 'unknown')}
+  Resource: {incident.get('resource_id', 'unknown')}
+
+{instances_section}
+
+{cpu_section}
+
+{alb_section}
+
+{unhealthy_section}
+
+{logs_section}
+
+Analyze this incident and respond with ONLY a valid JSON object following the format specified in your system instructions."""
+
+    return prompt
+</file>
+
+<file path="agent/context/__init__.py">
+
+</file>
+
+<file path="agent/context/cloudwatch_collector.py">
+"""
+Collecteur de contexte CloudWatch — Récupère logs et métriques
+pour nourrir le diagnostic RCA de Claude 3.
+"""
+import boto3
+import logging
+from datetime import datetime, timedelta, timezone
+from agent.config import AWS_REGION, PROJECT_NAME, ENVIRONMENT
+
+logger = logging.getLogger(__name__)
+
+
+class CloudWatchCollector:
+    def __init__(self, region: str = AWS_REGION):
+        self.cw_logs = boto3.client("logs", region_name=region)
+        self.cw_metrics = boto3.client("cloudwatch", region_name=region)
+        self.ec2 = boto3.client("ec2", region_name=region)
+
+    # ─────────────────────────────────────
+    # LOGS — Derniers événements de l'app
+    # ─────────────────────────────────────
+    def get_recent_app_logs(
+        self,
+        instance_id: str | None = None,
+        minutes: int = 10,
+        limit: int = 50
+    ) -> list[str]:
+        """
+        Récupère les derniers logs de l'application AAAH
+        depuis le log group CloudWatch.
+        """
+        log_group = f"/aaah/{ENVIRONMENT}/app"
+        logs = []
+
+        try:
+            # Lister les streams (filtrer par instance si fourni)
+            streams = self.cw_logs.describe_log_streams(
+                logGroupName=log_group,
+                orderBy="LastEventTime",
+                descending=True,
+                limit=10
+            ).get("logStreams", [])
+
+            for stream in streams:
+                stream_name = stream["logStreamName"]
+                
+                # Filtrer par instance_id si demandé
+                if instance_id and instance_id not in stream_name:
+                    continue
+
+                # Récupérer les événements récents
+                events = self.cw_logs.get_log_events(
+                    logGroupName=log_group,
+                    logStreamName=stream_name,
+                    startTime=int(
+                        (datetime.now(timezone.utc) - timedelta(minutes=minutes))
+                        .timestamp() * 1000
+                    ),
+                    limit=limit
+                ).get("events", [])
+
+                for event in events:
+                    timestamp = datetime.fromtimestamp(
+                        event["timestamp"] / 1000, tz=timezone.utc
+                    ).isoformat()
+                    logs.append(f"[{timestamp}] {event['message'].strip()}")
+
+                if len(logs) >= limit:
+                    break
+
+            logger.info(f"Collected {len(logs)} app log lines")
+            return logs[:limit]
+
+        except Exception as e:
+            logger.warning(f"Could not fetch app logs: {e}")
+            return [f"[WARN] Log collection failed: {str(e)}"]
+
+    # ─────────────────────────────────────
+    # MÉTRIQUES — Snapshot pour le diagnostic
+    # ─────────────────────────────────────
+    def get_cpu_metrics(
+        self,
+        asg_name: str,
+        minutes: int = 15
+    ) -> list[dict]:
+        """
+        Récupère l'historique CPU de l'ASG sur les N dernières minutes.
+        """
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(minutes=minutes)
+
+        try:
+            response = self.cw_metrics.get_metric_statistics(
+                Namespace="AWS/EC2",
+                MetricName="CPUUtilization",
+                Dimensions=[{"Name": "AutoScalingGroupName", "Value": asg_name}],
+                StartTime=start_time,
+                EndTime=end_time,
+                Period=60,
+                Statistics=["Average", "Maximum"]
+            )
+            
+            metrics = []
+            for point in response.get("Datapoints", []):
+                metrics.append({
+                    "timestamp": point["Timestamp"].isoformat(),
+                    "average_cpu": round(point["Average"], 2),
+                    "max_cpu": round(point["Maximum"], 2)
+                })
+            
+            # Trier par timestamp chronologique
+            metrics.sort(key=lambda x: x["timestamp"])
+            logger.info(f"Collected {len(metrics)} CPU data points")
+            return metrics
+
+        except Exception as e:
+            logger.warning(f"Could not fetch CPU metrics: {e}")
+            return []
+
+    def get_error_rate_metrics(
+        self,
+        alb_arn_suffix: str,
+        minutes: int = 15
+    ) -> dict:
+        """
+        Récupère les métriques 5xx et RequestCount de l'ALB.
+        """
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(minutes=minutes)
+        dimensions = [{"Name": "LoadBalancer", "Value": alb_arn_suffix}]
+
+        result = {"5xx_count": 0, "total_requests": 0, "error_rate": 0.0}
+
+        try:
+            # 5xx
+            resp_5xx = self.cw_metrics.get_metric_statistics(
+                Namespace="AWS/ApplicationELB",
+                MetricName="HTTPCode_Target_5XX_Count",
+                Dimensions=dimensions,
+                StartTime=start_time,
+                EndTime=end_time,
+                Period=60,
+                Statistics=["Sum"]
+            )
+            result["5xx_count"] = sum(
+                p["Sum"] for p in resp_5xx.get("Datapoints", [])
+            )
+
+            # Total requests
+            resp_req = self.cw_metrics.get_metric_statistics(
+                Namespace="AWS/ApplicationELB",
+                MetricName="RequestCount",
+                Dimensions=dimensions,
+                StartTime=start_time,
+                EndTime=end_time,
+                Period=60,
+                Statistics=["Sum"]
+            )
+            result["total_requests"] = sum(
+                p["Sum"] for p in resp_req.get("Datapoints", [])
+            )
+
+            if result["total_requests"] > 0:
+                result["error_rate"] = round(
+                    (result["5xx_count"] / result["total_requests"]) * 100, 2
+                )
+
+            logger.info(f"ALB metrics: {result}")
+            return result
+
+        except Exception as e:
+            logger.warning(f"Could not fetch ALB metrics: {e}")
+            return result
+
+    def get_unhealthy_host_count(
+        self,
+        alb_arn_suffix: str,
+        tg_arn_suffix: str,
+        minutes: int = 10
+    ) -> list[dict]:
+        """
+        Récupère l'historique des hosts unhealthy.
+        """
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(minutes=minutes)
+
+        try:
+            response = self.cw_metrics.get_metric_statistics(
+                Namespace="AWS/ApplicationELB",
+                MetricName="UnHealthyHostCount",
+                Dimensions=[
+                    {"Name": "LoadBalancer", "Value": alb_arn_suffix},
+                    {"Name": "TargetGroup", "Value": tg_arn_suffix}
+                ],
+                StartTime=start_time,
+                EndTime=end_time,
+                Period=60,
+                Statistics=["Average"]
+            )
+
+            data = []
+            for point in response.get("Datapoints", []):
+                data.append({
+                    "timestamp": point["Timestamp"].isoformat(),
+                    "unhealthy_hosts": point["Average"]
+                })
+            data.sort(key=lambda x: x["timestamp"])
+            return data
+
+        except Exception as e:
+            logger.warning(f"Could not fetch unhealthy host count: {e}")
+            return []
+
+    # ─────────────────────────────────────
+    # INSTANCES — Metadata EC2
+    # ─────────────────────────────────────
+    def get_asg_instances(self, asg_name: str) -> list[dict]:
+        """
+        Liste les instances de l'ASG avec leur statut.
+        """
+        try:
+            # Trouver les instances par tag
+            response = self.ec2.describe_instances(
+                Filters=[
+                    {"Name": "tag:aws:autoscaling:groupName", "Values": [asg_name]},
+                    {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]}
+                ]
+            )
+
+            instances = []
+            for reservation in response.get("Reservations", []):
+                for inst in reservation.get("Instances", []):
+                    instances.append({
+                        "instance_id": inst["InstanceId"],
+                        "state": inst["State"]["Name"],
+                        "type": inst["InstanceType"],
+                        "private_ip": inst.get("PrivateIpAddress", "N/A"),
+                        "public_ip": inst.get("PublicIpAddress", "N/A"),
+                        "launch_time": inst["LaunchTime"].isoformat()
+                    })
+
+            logger.info(f"Found {len(instances)} instances in ASG {asg_name}")
+            return instances
+
+        except Exception as e:
+            logger.error(f"Could not list ASG instances: {e}")
+            return []
+
+    # ─────────────────────────────────────
+    # ASSEMBLAGE — Contexte complet
+    # ─────────────────────────────────────
+    def build_context(
+        self,
+        incident: dict,
+        alb_arn_suffix: str | None = None,
+        tg_arn_suffix: str | None = None
+    ) -> dict:
+        """
+        Assemble le contexte complet pour le diagnostic IA
+        en fonction du type d'incident.
+        """
+        action_type = incident.get("action_type", "unknown")
+        asg_name = incident.get("resource_id", "")
+        
+        context = {
+            "incident": incident,
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "instances": self.get_asg_instances(asg_name),
+            "app_logs": [],
+            "cpu_metrics": [],
+            "alb_metrics": {},
+            "unhealthy_history": []
+        }
+
+        # Logs applicatifs (utile pour tous les cas)
+        context["app_logs"] = self.get_recent_app_logs(minutes=10, limit=30)
+
+        # CPU (utile pour scale-out)
+        if action_type == "scale-out":
+            context["cpu_metrics"] = self.get_cpu_metrics(asg_name, minutes=15)
+
+        # ALB metrics (utile pour service-down et error-rate)
+        if alb_arn_suffix:
+            if action_type == "rollback":
+                context["alb_metrics"] = self.get_error_rate_metrics(
+                    alb_arn_suffix, minutes=15
+                )
+            if action_type in ("restart-ssm", "rollback"):
+                context["unhealthy_history"] = self.get_unhealthy_host_count(
+                    alb_arn_suffix, tg_arn_suffix, minutes=10
+                )
+
+        return context
+</file>
+
+<file path="agent/context/incident_parser.py">
+"""
+Parsing des événements SNS provenant de CloudWatch Alarms
+"""
+import logging
+from agent.config import ASG_NAME, ALARM_TO_ACTION
+
+logger = logging.getLogger(__name__)
+
+def parse_sns_event(event: dict) -> dict:
+    sns_message = event.get("Records", [{}])[0].get("Sns", {}).get("Message", "{}")
+    
+    # Parser le JSON du message CloudWatch
+    try:
+        alarm_data = json.loads(sns_message) if isinstance(sns_message, str) else sns_message
+    except json.JSONDecodeError:
+        logger.error(f"Failed to parse SNS message: {sns_message}")
+        alarm_data = {}
+    
+    alarm_name = alarm_data.get("AlarmName", "unknown")
+    
+    # Déterminer le type d'action
+    action_type = ALARM_TO_ACTION.get(alarm_name, "unknown")
+    
+    # Déterminer la ressource affectée
+    resource_id = _extract_resource_id(alarm_data, action_type)
+    
+    incident = {
+        "alarm_name": alarm_name,
+        "alarm_arn": alarm_data.get("AlarmArn", ""),
+        "state": alarm_data.get("NewStateValue", "UNKNOWN"),
+        "old_state": alarm_data.get("OldStateValue", "UNKNOWN"),
+        "action_type": action_type,
+        "resource_id": resource_id,
+        "timestamp": alarm_data.get("StateChangeTime", ""),
+        "message": alarm_data,
+    }
+    
+    logger.info(f"Parsed incident: {incident}")
+    return incident
+
+def _extract_resource_id(alarm_data: dict, action_type: str) -> str:
+    """
+    Extrait l'ID de la ressource affectée selon le type d'alarme.
+    """
+    dimensions = alarm_data.get("Trigger", {}).get("Dimensions", [])
+    
+    for dim in dimensions:
+        if dim.get("name") == "AutoScalingGroupName":
+            return dim.get("value", ASG_NAME)
+    
+    # Pour les alarmes ALB, on retourne le nom de l'ASG par défaut
+    # (l'action SSM devra lister les instances unhealthy)
+    return ASG_NAME
+</file>
+
+<file path="agent/cooldown/__init__.py">
+
+</file>
+
+<file path="agent/cooldown/lock_manager.py">
+"""
+Gestionnaire de Cooldown Lock via DynamoDB
+Évite le flapping : empêche les remédiations répétées
+"""
+import time
+import boto3
+import logging
+from botocore.exceptions import ClientError
+from agent.config import DYNAMODB_TABLE_NAME, COOLDOWN_DURATIONS
+
+logger = logging.getLogger(__name__)
+
+class CooldownLockManager:
+    def __init__(self, table_name: str = DYNAMODB_TABLE_NAME):
+        self.dynamodb = boto3.resource("dynamodb")
+        self.table = self.dynamodb.Table(table_name)
+    
+    def acquire_lock(
+        self, 
+        alarm_name: str, 
+        resource_id: str, 
+        action_type: str
+    ) -> bool:
+        """
+        Tente d'acquérir un lock de cooldown.
+        
+        Args:
+            alarm_name: Nom de l'alarme (ex: "aaah-cpu-high")
+            resource_id: ID de la ressource (ex: "aaah-poc-asg")
+            action_type: Type d'action (ex: "scale-out")
+            
+        Returns:
+            True si le lock est acquis (première remédiation)
+            False si déjà en cooldown (flapping détecté)
+        """
+        lock_id = f"{alarm_name}:{resource_id}"
+        current_time = int(time.time())
+        cooldown_seconds = COOLDOWN_DURATIONS.get(action_type, 300)
+        expires_at = current_time + cooldown_seconds
+        
+        try:
+            # Tente de créer l'entrée (ConditionExpression empêche l'écrasement)
+            self.table.put_item(
+                Item={
+                    "lock_id": lock_id,
+                    "created_at": current_time,
+                    "expires_at": expires_at,
+                    "action_type": action_type,
+                    "alarm_name": alarm_name,
+                    "resource_id": resource_id,
+                },
+                ConditionExpression="attribute_not_exists(lock_id)"
+            )
+            logger.info(
+                f"✅ Lock acquired: {lock_id} "
+                f"(cooldown: {cooldown_seconds}s)"
+            )
+            return True
+            
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                # Lock existe déjà → en cooldown
+                logger.warning(
+                    f"⏳ Cooldown active: {lock_id} "
+                    f"(flapping prevented)"
+                )
+                return False
+            raise
+    
+    def release_lock(self, alarm_name: str, resource_id: str) -> None:
+        """
+        Libère manuellement un lock (utile si on veut forcer une remédiation).
+        En général, on laisse le TTL gérer l'expiration.
+        """
+        lock_id = f"{alarm_name}:{resource_id}"
+        try:
+            self.table.delete_item(Key={"lock_id": lock_id})
+            logger.info(f"🔓 Lock released: {lock_id}")
+        except ClientError as e:
+            logger.error(f"❌ Failed to release lock {lock_id}: {e}")
+    
+    def get_lock_info(self, alarm_name: str, resource_id: str) -> dict | None:
+        """
+        Récupère les informations d'un lock existant.
+        """
+        lock_id = f"{alarm_name}:{resource_id}"
+        try:
+            response = self.table.get_item(Key={"lock_id": lock_id})
+            return response.get("Item")
+        except ClientError as e:
+            logger.error(f"❌ Failed to get lock info {lock_id}: {e}")
+            return None
+</file>
+
+<file path="agent/notification/__init__.py">
+
+</file>
+
+<file path="agent/notification/jira_notifier.py">
+
+</file>
+
+<file path="agent/notification/slack_notifier.py">
+"""
+Notification Slack — Envoie un message structuré sur un channel
+utilise un Webhook URL stocke dans AWS Secrets Manager.
+"""
+import json
+import logging
+import boto3
+import urllib.request
+import urllib.error
+from botocore.exceptions import ClientError
+from agent.config import AWS_REGION
+
+logger = logging.getLogger(__name__)
+
+
+class SlackNotifier:
+    def __init__(self, secret_name: str, region: str = AWS_REGION):
+        self.secret_name = secret_name
+        self.secrets_client = boto3.client("secretsmanager", region_name=region)
+        self.webhook_url = None
+
+    def _get_webhook_url(self) -> str | None:
+        """
+        Récupère le webhook URL depuis Secrets Manager.
+        Retourne None si le secret n'existe pas encore (graceful degradation).
+        """
+        if self.webhook_url:
+            return self.webhook_url
+
+        try:
+            response = self.secrets_client.get_secret_value(
+                SecretId=self.secret_name
+            )
+            
+            # Le secret peut être une string directe ou un JSON
+            if "SecretString" in response:
+                secret_str = response["SecretString"]
+                try:
+                    secret_data = json.loads(secret_str)
+                    self.webhook_url = secret_data.get("webhook_url", secret_str)
+                except json.JSONDecodeError:
+                    self.webhook_url = secret_str
+                
+                logger.info("Slack webhook URL loaded from Secrets Manager")
+                return self.webhook_url
+
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ResourceNotFoundException":
+                logger.warning(
+                    f"Slack secret '{self.secret_name}' not found — "
+                    f"notifications disabled. Create the secret to enable."
+                )
+            else:
+                logger.error(f"Error fetching Slack secret: {e}")
+            
+        return None
+
+    def send(self, message: dict) -> bool:
+        """
+        Envoie un message Slack via webhook.
+        
+        Args:
+            message: Payload Slack (format Blocks API)
+            
+        Returns:
+            bool: True si envoyé avec succès, False sinon
+        """
+        webhook_url = self._get_webhook_url()
+        if not webhook_url:
+            logger.info("Slack notification skipped (no webhook configured)")
+            return False
+
+        try:
+            payload = json.dumps(message).encode("utf-8")
+            req = urllib.request.Request(
+                webhook_url,
+                data=payload,
+                headers={"Content-Type": "application/json"}
+            )
+            
+            with urllib.request.urlopen(req, timeout=10) as response:
+                if response.status == 200:
+                    logger.info("✅ Slack notification sent successfully")
+                    return True
+                else:
+                    logger.error(f"Slack returned status {response.status}")
+                    return False
+
+        except urllib.error.URLError as e:
+            logger.error(f"Slack webhook request failed: {e}")
+            return False
+        except Exception as e:
+            logger.error(f"Unexpected error sending Slack notification: {e}")
+            return False
+
+    def notify_incident(
+        self,
+        incident: dict,
+        diagnostic: dict,
+        action_result: dict
+    ) -> bool:
+        """
+        Construit et envoie un message Slack formaté pour un incident.
+        """
+        # Déterminer la couleur/emoji selon le résultat
+        action = action_result.get("action", "no_action")
+        success = action_result.get("success", False)
+        
+        status_emoji = "✅" if success else "⚠️"
+        if action == "no_action":
+            status_emoji = "👁️"
+        
+        # Mapping des noms d'actions pour l'affichage
+        action_labels = {
+            "scale_out": "Scale Out (+1 instance)",
+            "restart_service": "Restart Service (SSM)",
+            "rollback_deployment": "Rollback Deploiement",
+            "no_action": "Aucune action (surveillance)"
+        }
+        
+        action_label = action_labels.get(action, action)
+        
+        # Construire le message en format Blocks
+        message = {
+            "text": f"🚨 AAAH Incident: {incident.get('alarm_name', 'unknown')}",
+            "blocks": [
+                {
+                    "type": "header",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "🚨 AAAH — Incident Detecte et Traite"
+                    }
+                },
+                {
+                    "type": "section",
+                    "fields": [
+                        {
+                            "type": "mrkdwn",
+                            "text": f"*Alarme:*\n{incident.get('alarm_name', 'N/A')}"
+                        },
+                        {
+                            "type": "mrkdwn",
+                            "text": f"*Ressource:*\n`{incident.get('resource_id', 'N/A')}`"
+                        },
+                        {
+                            "type": "mrkdwn",
+                            "text": f"*Cause racine:*\n{diagnostic.get('root_cause', 'N/A')}"
+                        },
+                        {
+                            "type": "mrkdwn",
+                            "text": f"*Confiance:*\n{diagnostic.get('confidence', 0) * 100:.0f}%"
+                        }
+                    ]
+                },
+                {
+                    "type": "divider"
+                },
+                {
+                    "type": "section",
+                    "fields": [
+                        {
+                            "type": "mrkdwn",
+                            "text": f"{status_emoji} *Action:*\n{action_label}"
+                        },
+                        {
+                            "type": "mrkdwn",
+                            "text": f"*Heure:*\n{incident.get('timestamp', 'N/A')}"
+                        }
+                    ]
+                },
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"💡 *Raisonnement IA:*\n> {diagnostic.get('reasoning', 'N/A')}"
+                    }
+                }
+            ]
+        }
+        
+        # Ajouter les preuves si disponibles
+        evidence = diagnostic.get("evidence", [])
+        if evidence:
+            evidence_text = "\n".join(f"• {e}" for e in evidence[:5])
+            message["blocks"].append({
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        "text": f"🔍 *Preuves:*\n{evidence_text}"
+                    }
+                ]
+            })
+        
+        return self.send(message)
+</file>
+
+<file path="agent/remediation/__init__.py">
+
+</file>
+
+<file path="agent/remediation/action_executor.py">
+"""
+Orchestrateur d'actions de remédiation.
+Appelle le bon module selon le type d'action recommandé par l'IA.
+"""
+import logging
+from agent.remediation.scale_out import ScaleOutRemediation
+from agent.remediation.restart_service import RestartServiceRemediation
+from agent.remediation.rollback import RollbackRemediation
+from agent.config import ASG_NAME
+
+logger = logging.getLogger(__name__)
+
+
+class ActionExecutor:
+    """
+    Exécuteur d'actions avec whitelist stricte.
+    L'IA recommande, cet exécuteur valide et exécute.
+    """
+    
+    # Mapping action → module de remédiation
+    ACTION_HANDLERS = {
+        "scale_out": "execute_scale_out",
+        "restart_service": "execute_restart",
+        "rollback_deployment": "execute_rollback",
+    }
+
+    def __init__(self):
+        self.scale_out = ScaleOutRemediation()
+        self.restart = RestartServiceRemediation()
+        self.rollback = RollbackRemediation()
+
+    def execute(
+        self,
+        action_type: str,
+        incident: dict,
+        diagnostic: dict,
+        context: dict
+    ) -> dict:
+        """
+        Exécute l'action de remédiation après validation.
+        
+        Args:
+            action_type: Type d'action (doit être dans ACTION_HANDLERS)
+            incident: Détails de l'incident
+            diagnostic: Diagnostic de l'IA
+            context: Contexte collecté
+            
+        Returns:
+            dict: Résultat de l'exécution
+        """
+        logger.info(f"⚡ Executing action: {action_type}")
+
+        # Validation: l'action doit être dans la whitelist
+        handler_name = self.ACTION_HANDLERS.get(action_type)
+        if not handler_name:
+            logger.warning(f"🚫 Unknown action type: {action_type}")
+            return {
+                "success": False,
+                "action": action_type,
+                "error": f"Action '{action_type}' not in whitelist"
+            }
+
+        # Appeler le handler correspondant
+        handler = getattr(self, handler_name)
+        return handler(incident, diagnostic, context)
+
+    def execute_scale_out(
+        self,
+        incident: dict,
+        diagnostic: dict,
+        context: dict
+    ) -> dict:
+        """Exécute un scale out de l'ASG."""
+        asg_name = incident.get("resource_id", ASG_NAME)
+        
+        # Extraire le nombre d'instances à ajouter (défaut: 1)
+        scale_by = 1
+        
+        return self.scale_out.execute(asg_name, scale_by)
+
+    def execute_restart(
+        self,
+        incident: dict,
+        diagnostic: dict,
+        context: dict
+    ) -> dict:
+        """Redémarre le service via SSM."""
+        asg_name = incident.get("resource_id", ASG_NAME)
+        
+        return self.restart.execute(asg_name)
+
+    def execute_rollback(
+        self,
+        incident: dict,
+        diagnostic: dict,
+        context: dict
+    ) -> dict:
+        """Simule un rollback de déploiement."""
+        # Extraire les métriques d'erreur du contexte
+        alb_metrics = context.get("alb_metrics", {})
+        error_rate = alb_metrics.get("error_rate", 0.0)
+        error_count = alb_metrics.get("5xx_count", 0)
+        
+        # L'ALB ARN suffix n'est pas dans l'incident, on le passe vide
+        alb_arn_suffix = ""
+        
+        return self.rollback.execute(alb_arn_suffix, error_rate, error_count)
+</file>
+
+<file path="agent/remediation/restart_service.py">
+"""
+Remédiation: Restart Service — Redémarre l'app via SSM
+Cas d'usage: Health check ALB en échec (Service Down)
+"""
+import time
+import logging
+import boto3
+from botocore.exceptions import ClientError
+from agent.config import AWS_REGION
+
+logger = logging.getLogger(__name__)
+
+# Document SSM par défaut pour exécuter des commandes shell
+SSM_DOCUMENT = "AWS-RunShellScript"
+
+# Commande pour redémarrer le service AAAH
+RESTART_COMMAND = "systemctl restart aaah-app && sleep 2 && systemctl is-active aaah-app"
+
+
+class RestartServiceRemediation:
+    def __init__(self, region: str = AWS_REGION):
+        self.ssm_client = boto3.client("ssm", region_name=region)
+        self.ec2_client = boto3.client("ec2", region_name=region)
+        self.timeout = 300  # 5 minutes max pour attendre le résultat
+
+    def _get_unhealthy_instances(self, asg_name: str) -> list[str]:
+        """
+        Identifie les instances de l'ASG qui sont en état unhealthy.
+        Pour le PoC, on restart TOUTES les instances de l'ASG
+        (en production, on ciblerait uniquement les unhealthy).
+        """
+        try:
+            response = self.ec2_client.describe_instances(
+                Filters=[
+                    {"Name": "tag:aws:autoscaling:groupName", "Values": [asg_name]},
+                    {"Name": "instance-state-name", "Values": ["running"]}
+                ]
+            )
+
+            instances = []
+            for reservation in response.get("Reservations", []):
+                for inst in reservation.get("Instances", []):
+                    instances.append(inst["InstanceId"])
+
+            logger.info(f"Found {len(instances)} running instances in ASG")
+            return instances
+
+        except ClientError as e:
+            logger.error(f"Failed to list instances: {e}")
+            return []
+
+    def _execute_ssm_command(
+        self,
+        instance_ids: list[str],
+        command: str
+    ) -> dict:
+        """
+        Exécute une commande SSM sur les instances cibles.
+        """
+        logger.info(
+            f"🔧 Executing SSM command on {len(instance_ids)} instance(s): {command[:50]}..."
+        )
+
+        try:
+            # Envoyer la commande
+            response = self.ssm_client.send_command(
+                DocumentName=SSM_DOCUMENT,
+                InstanceIds=instance_ids,
+                Parameters={"commands": [command]},
+                TimeoutSeconds=60,
+                Comment="AAAH: Restart application service"
+            )
+
+            command_id = response["Command"]["CommandId"]
+            logger.info(f"SSM Command sent: {command_id}")
+
+            # Attendre le résultat
+            return self._wait_for_command(command_id, len(instance_ids))
+
+        except ClientError as e:
+            logger.error(f"SSM command failed: {e}")
+            return {
+                "success": False,
+                "error": str(e),
+                "command_id": None
+            }
+
+    def _wait_for_command(
+        self,
+        command_id: str,
+        expected_count: int,
+        poll_interval: int = 5
+    ) -> dict:
+        """
+        Attend que la commande SSM se termine et retourne le résultat.
+        """
+        start_time = time.time()
+        results = {"success": True, "invocations": []}
+
+        while time.time() - start_time < self.timeout:
+            try:
+                response = self.ssm_client.list_command_invocations(
+                    CommandId=command_id,
+                    Details=True
+                )
+
+                invocations = response.get("CommandInvocations", [])
+                
+                if len(invocations) >= expected_count:
+                    # Tous les résultats sont disponibles
+                    for inv in invocations:
+                        instance_id = inv["InstanceId"]
+                        status = inv["Status"]
+                        
+                        # Extraire la sortie de la commande
+                        output = ""
+                        if "CommandPlugins" in inv and inv["CommandPlugins"]:
+                            output = inv["CommandPlugins"][0].get("Output", "")
+
+                        success = status in ("Success", "InProgress")
+                        results["invocations"].append({
+                            "instance_id": instance_id,
+                            "status": status,
+                            "output": output[:500],  # Limiter la taille
+                            "success": success
+                        })
+
+                        if not success:
+                            results["success"] = False
+
+                    results["command_id"] = command_id
+                    return results
+
+                time.sleep(poll_interval)
+
+            except ClientError as e:
+                logger.error(f"Error polling command: {e}")
+                results["success"] = False
+                results["error"] = str(e)
+                return results
+
+        # Timeout
+        logger.error(f"Timeout waiting for SSM command {command_id}")
+        results["success"] = False
+        results["error"] = "Timeout waiting for command completion"
+        results["command_id"] = command_id
+        return results
+
+    def execute(self, asg_name: str) -> dict:
+        """
+        Redémarre le service sur toutes les instances de l'ASG.
+        
+        Args:
+            asg_name: Nom de l'Auto Scaling Group
+            
+        Returns:
+            dict: Résultat de l'action
+        """
+        logger.info(f"🔄 Restarting service on ASG '{asg_name}'")
+
+        # 1. Identifier les instances
+        instances = self._get_unhealthy_instances(asg_name)
+        if not instances:
+            return {
+                "success": False,
+                "action": "restart_service",
+                "reason": "No running instances found in ASG"
+            }
+
+        # 2. Exécuter le restart via SSM
+        result = self._execute_ssm_command(instances, RESTART_COMMAND)
+        result["action"] = "restart_service"
+        result["asg_name"] = asg_name
+        result["target_instances"] = instances
+
+        if result["success"]:
+            logger.info(f"✅ Service restart completed on {len(instances)} instance(s)")
+            result["message"] = f"Service restarted on {len(instances)} instance(s)"
+        else:
+            logger.error(f"❌ Service restart failed")
+
+        return result
+</file>
+
+<file path="agent/remediation/rollback.py">
+"""
+Remédiation: Rollback — Simule un rollback de déploiement
+Cas d'usage: Taux d'erreur 5xx > 5%
+
+NOTE: Dans un vrai système, le rollback interagirait avec:
+- CodeDeploy (deployment rollback)
+- EKS (kubectl rollout undo)
+- ECS (force new deployment avec ancienne task definition)
+
+Pour ce PoC, on simule en:
+1. Enregistrant l'action dans CloudWatch Logs
+2. Notifiant l'équipe (via Slack/Jira plus tard)
+3. Marquant l'alarme comme traitée
+"""
+import logging
+import boto3
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
+from agent.config import AWS_REGION, PROJECT_NAME, ENVIRONMENT
+
+logger = logging.getLogger(__name__)
+
+
+class RollbackRemediation:
+    def __init__(self, region: str = AWS_REGION):
+        self.cw_logs = boto3.client("logs", region_name=region)
+        self.log_group = f"/aaah/{ENVIRONMENT}/rollback"
+
+    def _ensure_log_group(self):
+        """Crée le log group s'il n'existe pas."""
+        try:
+            self.cw_logs.create_log_group(logGroupName=self.log_group)
+            logger.info(f"Created log group: {self.log_group}")
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceAlreadyExistsException":
+                raise
+
+    def _log_rollback_event(self, details: dict):
+        """Enregistre l'événement de rollback dans CloudWatch Logs."""
+        self._ensure_log_group()
+
+        log_stream = f"rollback-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action": "ROLLBACK_INITIATED",
+            "reason": "High 5xx error rate detected",
+            "details": details,
+            "note": "POC SIMULATION - In production, this would trigger CodeDeploy/ECS/EKS rollback"
+        }
+
+        self.cw_logs.put_log_events(
+            logGroupName=self.log_group,
+            logStreamName=log_stream,
+            logEvents=[
+                {
+                    "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+                    "message": str(event)
+                }
+            ]
+        )
+
+        logger.info(f"Rollback event logged to {self.log_group}/{log_stream}")
+
+    def execute(
+        self,
+        alb_arn_suffix: str,
+        error_rate: float,
+        error_count: int
+    ) -> dict:
+        """
+        Simule un rollback de déploiement.
+        
+        Args:
+            alb_arn_suffix: Suffixe ARN de l'ALB
+            error_rate: Taux d'erreur détecté (%)
+            error_count: Nombre d'erreurs 5xx
+            
+        Returns:
+            dict: Résultat de l'action (simulé)
+        """
+        logger.info(
+            f"⏪ Initiating rollback simulation "
+            f"(error_rate={error_rate}%, errors={error_count})"
+        )
+
+        details = {
+            "alb_arn_suffix": alb_arn_suffix,
+            "error_rate_percent": error_rate,
+            "error_count": error_count,
+            "triggered_by": "aaah-high-error-rate alarm"
+        }
+
+        try:
+            # Logger l'événement
+            self._log_rollback_event(details)
+
+            # En production, ici on ferait:
+            # - CodeDeploy: create_deployment(previous_revision)
+            # - ECS: update_service(force_new_deployment=true, task_definition=old_arn)
+            # - EKS: kubectl rollout undo deployment/app
+
+            result = {
+                "success": True,
+                "action": "rollback_deployment",
+                "simulated": True,
+                "message": (
+                    "Rollback SIMULATED and logged. "
+                    "In production, this would trigger actual deployment rollback "
+                    "via CodeDeploy/ECS/EKS."
+                ),
+                "details": details,
+                "log_group": self.log_group
+            }
+
+            logger.info(f"✅ Rollback simulation completed")
+            return result
+
+        except ClientError as e:
+            logger.error(f"❌ Rollback failed: {e}")
+            return {
+                "success": False,
+                "action": "rollback_deployment",
+                "error": str(e),
+                "details": details
+            }
+</file>
+
+<file path="agent/remediation/scale_out.py">
+"""
+Remédiation: Scale Out — Ajoute une instance à l'ASG
+Cas d'usage: CPU > 80% pendant 5 minutes
+"""
+import logging
+import boto3
+from botocore.exceptions import ClientError
+from agent.config import AWS_REGION
+
+logger = logging.getLogger(__name__)
+
+
+class ScaleOutRemediation:
+    def __init__(self, region: str = AWS_REGION):
+        self.asg_client = boto3.client("autoscaling", region_name=region)
+
+    def execute(self, asg_name: str, scale_by: int = 1) -> dict:
+        """
+        Augmente la capacité désirée de l'ASG.
+        
+        Args:
+            asg_name: Nom de l'Auto Scaling Group
+            scale_by: Nombre d'instances à ajouter (défaut: 1)
+            
+        Returns:
+            dict: Résultat de l'action
+        """
+        logger.info(f"📈 Scaling out ASG '{asg_name}' by {scale_by} instance(s)")
+
+        try:
+            # Récupérer la capacité actuelle
+            current = self.asg_client.describe_auto_scaling_groups(
+                AutoScalingGroupNames=[asg_name]
+            )["AutoScalingGroups"][0]
+            
+            current_desired = current["DesiredCapacity"]
+            current_max = current["MaxSize"]
+            new_desired = min(current_desired + scale_by, current_max)
+
+            if new_desired == current_desired:
+                logger.warning(
+                    f"⚠️ Cannot scale out: already at max capacity ({current_max})"
+                )
+                return {
+                    "success": False,
+                    "action": "scale_out",
+                    "reason": f"Already at max capacity ({current_max})",
+                    "current_desired": current_desired,
+                    "new_desired": current_desired
+                }
+
+            # Exécuter le scale out
+            self.asg_client.set_desired_capacity(
+                AutoScalingGroupName=asg_name,
+                DesiredCapacity=new_desired
+            )
+
+            logger.info(
+                f"✅ Scale out successful: {current_desired} → {new_desired}"
+            )
+
+            return {
+                "success": True,
+                "action": "scale_out",
+                "asg_name": asg_name,
+                "previous_desired": current_desired,
+                "new_desired": new_desired,
+                "message": f"Desired capacity increased from {current_desired} to {new_desired}"
+            }
+
+        except ClientError as e:
+            logger.error(f"❌ Scale out failed: {e}")
+            return {
+                "success": False,
+                "action": "scale_out",
+                "error": str(e),
+                "asg_name": asg_name
+            }
+</file>
+
+<file path="agent/__init__.py">
+
+</file>
+
+<file path="agent/config.py">
+"""
+Configuration centralisée de l'Agent AAAH
+"""
+import os
+
+# AWS
+AWS_REGION = os.getenv("AWS_REGION", "eu-west-1")
+PROJECT_NAME = os.getenv("PROJECT_NAME", "aaah")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "poc")
+
+# DynamoDB
+DYNAMODB_TABLE_NAME = f"{PROJECT_NAME}-{ENVIRONMENT}-cooldown-locks"
+
+# Cooldown durations en secondes
+COOLDOWN_DURATIONS = {
+    "scale-out": 600,      # 10 minutes après un scale out
+    "restart-ssm": 300,    # 5 minutes après un restart
+    "rollback": 900,       # 15 minutes après un rollback
+}
+
+# Bedrock
+BEDROCK_MODEL_ID = os.getenv(
+    "BEDROCK_MODEL_ID", 
+    "anthropic.claude-3-sonnet-20240229-v1:0"
+)
+BEDROCK_MAX_TOKENS = int(os.getenv("BEDROCK_MAX_TOKENS", "2000"))
+
+# ASG
+ASG_NAME = os.getenv("ASG_NAME", "aaah-poc-asg")
+
+# Whitelist stricte des actions autorisées
+ALLOWED_ACTIONS = [
+    "scale_out",
+    "restart_service", 
+    "rollback_deployment",
+    "no_action",  # L'IA peut décider de ne rien faire
+]
+</file>
+
+<file path="agent/lambda_handler.py">
+"""
+Point d'entrée Lambda — Orchestrateur AAAH v3 (FINAL)
+Chaîne complète: SNS → Cooldown → Context → Bedrock → Action → Notify
+"""
+import json
+import os
+import logging
+import traceback
+from agent.cooldown.lock_manager import CooldownLockManager
+from agent.context.incident_parser import parse_sns_event
+from agent.context.cloudwatch_collector import CloudWatchCollector
+from agent.ai.bedrock_client import BedrockClient
+from agent.remediation.action_executor import ActionExecutor
+from agent.notification.slack_notifier import SlackNotifier
+from agent.config import ALLOWED_ACTIONS, ASG_NAME
+
+logger = logging.getLogger(__name__)
+
+# Initialisation hors du handler (cold start optimization)
+lock_manager = CooldownLockManager()
+cw_collector = CloudWatchCollector()
+bedrock_client = BedrockClient()
+action_executor = ActionExecutor()
+
+# Suffixes ALB/TG — variables d'environnement Lambda
+ALB_ARN_SUFFIX = os.getenv("ALB_ARN_SUFFIX", "")
+TG_ARN_SUFFIX = os.getenv("TG_ARN_SUFFIX", "")
+
+# Slack notifier — graceful degradation si le secret n'existe pas
+SLACK_SECRET_NAME = os.getenv("SLACK_WEBHOOK_SECRET", "")
+slack_notifier = SlackNotifier(SLACK_SECRET_NAME) if SLACK_SECRET_NAME else None
+
+
+def lambda_handler(event, context):
+    """
+    Handler principal Lambda
+    """
+    logger.info(f"🔔 Lambda invoked. RequestId: {context.aws_request_id}")
+
+    try:
+        # 1. Parser l'événement SNS
+        incident = parse_sns_event(event)
+        logger.info(
+            f"📊 Incident: {incident['alarm_name']} "
+            f"({incident['old_state']} → {incident['state']})"
+        )
+
+        # Ignorer les transitions non-ALARM
+        if incident["state"] != "ALARM":
+            logger.info(f"⏭️ Skipping non-ALARM state: {incident['state']}")
+            return _response("SKIPPED", "Not an ALARM state", incident)
+
+        # 2. Vérifier le cooldown
+        if not lock_manager.acquire_lock(
+            alarm_name=incident["alarm_name"],
+            resource_id=incident["resource_id"],
+            action_type=incident["action_type"]
+        ):
+            logger.info("⏳ Cooldown active — flapping prevented")
+            return _response("SKIPPED", "Cooldown active - flapping prevented", incident)
+
+        # 3. Collecter le contexte
+        logger.info("🔍 Collecting context from CloudWatch...")
+        context_data = cw_collector.build_context(
+            incident=incident,
+            alb_arn_suffix=ALB_ARN_SUFFIX,
+            tg_arn_suffix=TG_ARN_SUFFIX
+        )
+        logger.info(
+            f"📋 Context: "
+            f"{len(context_data.get('app_logs', []))} logs, "
+            f"{len(context_data.get('cpu_metrics', []))} CPU pts, "
+            f"{len(context_data.get('instances', []))} instances"
+        )
+
+        # 4. Appeler Bedrock pour le diagnostic
+        logger.info("🧠 Calling Claude 3 for RCA...")
+        diagnostic = bedrock_client.analyze_incident(incident, context_data)
+        logger.info(
+            f"🩺 Diagnostic: {diagnostic['root_cause_category']} "
+            f"→ {diagnostic['recommended_action']} "
+            f"(confidence: {diagnostic['confidence']})"
+        )
+
+        # 5. Valider l'action recommandée (WHITELIST STRICTE)
+        recommended = diagnostic.get("recommended_action", "no_action")
+        if recommended not in ALLOWED_ACTIONS:
+            logger.warning(f"🚫 AI recommended unauthorized action '{recommended}' — blocked")
+            recommended = "no_action"
+
+        # Vérifier la confiance minimum
+        if diagnostic.get("confidence", 0) < 0.5:
+            logger.warning(f"⚠️ Low confidence ({diagnostic['confidence']}) — skipping")
+            recommended = "no_action"
+
+        # 6. Exécuter l'action de remédiation
+        action_result = None
+        if recommended != "no_action":
+            logger.info(f"⚡ Executing remediation: {recommended}")
+            action_result = action_executor.execute(
+                action_type=recommended,
+                incident=incident,
+                diagnostic=diagnostic,
+                context=context_data
+            )
+            if not action_result.get("success", False):
+                logger.warning(
+                    f"⚠️ Remediation issue: "
+                    f"{action_result.get('error', action_result.get('message', ''))}"
+                )
+        else:
+            logger.info("✋ No action taken")
+            action_result = {
+                "status": "NO_ACTION",
+                "reason": diagnostic.get("reasoning", "Low confidence")
+            }
+
+        # 7. Notifier Slack
+        if slack_notifier:
+            try:
+                slack_notifier.notify_incident(incident, diagnostic, action_result)
+            except Exception as e:
+                logger.error(f"Slack notification failed (non-blocking): {e}")
+
+        # 8. Construire la réponse finale
+        result = {
+            "incident": {
+                "alarm": incident.get("alarm_name"),
+                "state": incident.get("state"),
+                "resource": incident.get("resource_id"),
+                "time": incident.get("timestamp")
+            },
+            "diagnostic": {
+                "root_cause": diagnostic.get("root_cause_category"),
+                "action": recommended,
+                "confidence": diagnostic.get("confidence"),
+                "reasoning": diagnostic.get("reasoning"),
+            },
+            "remediation": {
+                "executed": recommended != "no_action",
+                "success": action_result.get("success", False) if action_result else None,
+                "details": action_result
+            }
+        }
+
+        logger.info(f"✅ Processing complete")
+        return _response("SUCCESS", result)
+
+    except Exception as e:
+        logger.error(f"❌ Fatal error: {str(e)}")
+        logger.error(traceback.format_exc())
+        return _response("ERROR", {"error": str(e)})
+
+
+def _response(status: str, body, incident: dict | None = None) -> dict:
+    """Formatage standard de la réponse Lambda"""
+    payload = {"status": status}
+    if incident:
+        payload["incident_summary"] = {
+            "alarm": incident.get("alarm_name"),
+            "action_type": incident.get("action_type"),
+            "resource": incident.get("resource_id")
+        }
+    payload.update(body if isinstance(body, dict) else {"message": body})
+    return {"statusCode": 200, "body": json.dumps(payload, default=str)}
+</file>
+
+<file path="terraform/modules/dynamodb/main.tf">
+# ═══════════════════════════════════════════════════════
+# MODULE DYNAMODB — Cooldown Lock (Anti-Flapping)
+# ═══════════════════════════════════════════════════════
+
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+}
+
+resource "aws_dynamodb_table" "cooldown_locks" {
+  name         = "${local.name_prefix}-cooldown-locks"
+  billing_mode = "PAY_PER_REQUEST"  # Pas de coût fixe pour un PoC
+  
+  # Clé de partition : identifiant unique du lock
+  # Format : "{alarm_name}:{resource_id}"
+  # Exemple : "aaah-cpu-high:aaah-poc-asg"
+  hash_key = "lock_id"
+  
+  # Clé de tri : timestamp de création (pour debug/historique)
+  range_key = "created_at"
+  
+  attribute {
+    name = "lock_id"
+    type = "S"
+  }
+  
+  attribute {
+    name = "created_at"
+    type = "N"
+  }
+  
+  # TTL automatique — les entrées expirent après X secondes
+  # AWS les supprime automatiquement, pas besoin de cleanup
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+  
+  tags = {
+    Name    = "${local.name_prefix}-cooldown-locks"
+    Project = var.project_name
+  }
+}
+
+# CloudWatch Alarm pour surveiller les throttles (optionnel mais recommandé)
+resource "aws_cloudwatch_metric_alarm" "dynamodb_throttles" {
+  alarm_name          = "${local.name_prefix}-dynamodb-throttles"
+  alarm_description   = "DynamoDB throttles detected on cooldown table"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  metric_name         = "ConsumedReadCapacityUnits"
+  namespace           = "AWS/DynamoDB"
+  period              = 300
+  statistic           = "Sum"
+  dimensions = {
+    TableName = aws_dynamodb_table.cooldown_locks.name
+  }
+  alarm_actions = [var.sns_topic_arn]
+  
+  tags = {
+    Name    = "${local.name_prefix}-dynamodb-throttles"
+    Project = var.project_name
+  }
+}
+</file>
+
+<file path="terraform/modules/dynamodb/outputs.tf">
+output "table_name" {
+  description = "Nom de la table DynamoDB cooldown locks"
+  value       = aws_dynamodb_table.cooldown_locks.name
+}
+
+output "table_arn" {
+  description = "ARN de la table DynamoDB"
+  value       = aws_dynamodb_table.cooldown_locks.arn
+}
+</file>
+
+<file path="terraform/modules/dynamodb/variables.tf">
+variable "project_name" {
+  type = string
+}
+
+variable "environment" {
+  type = string
+}
+
+variable "sns_topic_arn" {
+  description = "ARN du topic SNS pour les alertes (optionnel)"
+  type        = string
+  default     = ""
+}
+</file>
+
+<file path="terraform/modules/lambda/main.tf">
+# ═══════════════════════════════════════════════════════
+# MODULE LAMBDA — Agent IA Orchestrator
+# ═══════════════════════════════════════════════════════
+
+locals {
+  name_prefix = "${var.project_name}-${var.environment}"
+}
+
+# ─────────────────────────────────────────
+# PACKAGING — Zip le code Python de l'agent
+# ─────────────────────────────────────────
+data "archive_file" "agent" {
+  type        = "zip"
+  output_path = "${path.module}/agent.zip"
+  
+  # Exclure les fichiers de test et les artefacts
+  excludes = [
+    "tests/",
+    "*.pyc",
+    "__pycache__/",
+    ".venv/",
+    "venv/",
+    "*.zip"
+  ]
+
+  source_dir = var.agent_source_dir
+}
+
+# ─────────────────────────────────────────
+# LAMBDA FUNCTION
+# ─────────────────────────────────────────
+resource "aws_lambda_function" "agent" {
+  function_name = "${local.name_prefix}-aiops-agent"
+  
+  filename         = data.archive_file.agent.output_path
+  source_code_hash = data.archive_file.agent.output_base64sha256
+  
+  handler = "lambda_handler.lambda_handler"
+  runtime = "python3.11"
+  
+  role = var.lambda_role_arn
+  
+  # 5 minutes max : Bedrock + SSM peuvent être lents
+  timeout = 300
+  
+  # 512 MB : suffisant pour le parsing JSON et l'appel Bedrock
+  memory_size = 512
+  
+  # Variables d'environnement — injectées depuis les autres modules
+  environment {
+    variables = {
+      PROJECT_NAME            = var.project_name
+      ENVIRONMENT             = var.environment
+      ASG_NAME                = var.asg_name
+      ALB_ARN_SUFFIX          = var.alb_arn_suffix
+      TG_ARN_SUFFIX           = var.tg_arn_suffix
+      DYNAMODB_TABLE_NAME     = var.dynamodb_table_name
+      BEDROCK_MODEL_ID        = var.bedrock_model_id
+      BEDROCK_MAX_TOKENS      = "2000"
+      SLACK_WEBHOOK_SECRET    = "${local.name_prefix}/slack-webhook"
+      LOG_LEVEL               = "INFO"
+    }
+  }
+  
+  # Tags
+  tags = {
+    Name    = "${local.name_prefix}-aiops-agent"
+    Project = var.project_name
+  }
+}
+
+# ─────────────────────────────────────────
+# LOG GROUP — Logs de la Lambda
+# ─────────────────────────────────────────
+resource "aws_cloudwatch_log_group" "lambda" {
+  name              = "/aws/lambda/${aws_lambda_function.agent.function_name}"
+  retention_in_days = 14  # Garder 14 jours pour le debug du PoC
+  
+  tags = {
+    Name    = "${local.name_prefix}-lambda-logs"
+    Project = var.project_name
+  }
+}
+
+# ─────────────────────────────────────────
+# SNS → LAMBDA TRIGGER
+# Autorise le topic SNS a invoquer la Lambda
+# ─────────────────────────────────────────
+resource "aws_lambda_permission" "sns" {
+  statement_id  = "AllowSNSInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.agent.function_name
+  principal     = "sns.amazonaws.com"
+  source_arn    = var.sns_topic_arn
+}
+
+# Abonne la Lambda au topic SNS (en plus de l'email existant)
+resource "aws_sns_topic_subscription" "lambda" {
+  topic_arn = var.sns_topic_arn
+  protocol  = "lambda"
+  endpoint  = aws_lambda_function.agent.arn
+}
+</file>
+
+<file path="terraform/modules/lambda/outputs.tf">
+output "function_name" {
+  description = "Nom de la fonction Lambda"
+  value       = aws_lambda_function.agent.function_name
+}
+
+output "function_arn" {
+  description = "ARN de la fonction Lambda"
+  value       = aws_lambda_function.agent.arn
+}
+
+output "log_group_name" {
+  description = "Nom du log group CloudWatch de la Lambda"
+  value       = aws_cloudwatch_log_group.lambda.name
+}
+</file>
+
+<file path="terraform/modules/lambda/variables.tf">
+variable "project_name" {
+  type = string
+}
+
+variable "environment" {
+  type = string
+}
+
+variable "aws_region" {
+  type = string
+}
+
+variable "agent_source_dir" {
+  description = "Chemin vers le dossier source de l'agent Python (relatif au module)"
+  type        = string
+  default     = "../../../agent"
+}
+
+variable "lambda_role_arn" {
+  description = "ARN du role IAM pour la Lambda (depuis le module IAM)"
+  type        = string
+}
+
+variable "sns_topic_arn" {
+  description = "ARN du topic SNS (depuis le module SNS)"
+  type        = string
+}
+
+variable "asg_name" {
+  description = "Nom de l'ASG (depuis le module ASG)"
+  type        = string
+}
+
+variable "alb_arn_suffix" {
+  description = "Suffixe ARN de l'ALB (depuis le module ASG)"
+  type        = string
+}
+
+variable "tg_arn_suffix" {
+  description = "Suffixe ARN du Target Group (depuis le module ASG)"
+  type        = string
+}
+
+variable "dynamodb_table_name" {
+  description = "Nom de la table DynamoDB cooldown (depuis le module DynamoDB)"
+  type        = string
+}
+
+variable "bedrock_model_id" {
+  description = "ID du modele Bedrock a utiliser"
+  type        = string
+  default     = "anthropic.claude-3-sonnet-20240229-v1:0"
+}
+</file>
 
 <file path="terraform/modules/asg/main.tf">
 # ═══════════════════════════════════════════════════════
@@ -1685,7 +3643,33 @@ module "cloudwatch" {
 }
 
 
+# ============================================
+# Module DynamoDB (Cooldown Lock)
+# ============================================
+module "dynamodb" {
+  source       = "./modules/dynamodb"
+  project_name = var.project_name
+  environment  = var.environment
+  sns_topic_arn = module.sns.topic_arn
+}
 
+# ============================================
+# Module Lambda (Agent IA)
+# ============================================
+module "lambda" {
+  source             = "./modules/lambda"
+  project_name       = var.project_name
+  environment        = var.environment
+  aws_region         = var.aws_region
+  agent_source_dir   = "${path.module}/../agent"
+  lambda_role_arn    = module.iam.lambda_role_arn
+  sns_topic_arn      = module.sns.topic_arn
+  asg_name           = module.asg.asg_name
+  alb_arn_suffix     = module.asg.alb_arn_suffix
+  tg_arn_suffix      = module.asg.target_group_arn_suffix
+  dynamodb_table_name = module.dynamodb.table_name
+  bedrock_model_id   = "anthropic.claude-3-sonnet-20240229-v1:0"
+}
 # ─────────────────────────────────────────
 # DATA SOURCES
 # ─────────────────────────────────────────
@@ -1764,6 +3748,11 @@ output "alarm_service_down_arn" {
 output "alarm_high_error_rate_arn" {
   description = "ARN alarme High Error Rate"
   value       = module.cloudwatch.alarm_high_error_rate_arn
+}
+
+output "dynamodb_cooldown_table_name" {
+  description = "Nom de la table DynamoDB pour les cooldown locks"
+  value       = module.dynamodb.table_name
 }
 </file>
 
@@ -1867,41 +3856,153 @@ variable "alert_email" {
 }
 </file>
 
-<file path=".directory">
-[Desktop Entry]
-Icon=folder-brown
-</file>
-
 <file path=".gitignore">
-# Terraform
+# ═══════════════════════════════════════════════════════════
+# AAAH — AWS AIOps Autonomous Healer
+# .gitignore complet pour projet Terraform + Python (Lambda)
+# ═══════════════════════════════════════════════════════════
+
+# ─────────────────────────────────────────
+# TERRAFORM
+# ─────────────────────────────────────────
 .terraform/
 .terraform.lock.hcl
-terraform.tfstate
-terraform.tfstate.backup
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
 *.tfvars.local
+*.tfplan
 crash.log
+crash.*.log
 override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+terraform.rc
 
-# Python
+# ─────────────────────────────────────────
+# PYTHON
+# ─────────────────────────────────────────
 __pycache__/
 *.py[cod]
+*$py.class
+*.so
+*.egg
 *.egg-info/
 dist/
 build/
+eggs/
+sdist/
+develop-eggs/
+.installed.cfg
+lib/
+lib64/
+parts/
+*.manifest
+*.spec
+
+# Environnements virtuels
 .env
+.venv
+env/
 venv/
-.venv/
+ENV/
+env.bak/
+venv.bak/
 
-# AWS
+# Outils Python
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.cover
+.hypothesis/
+.tox/
+.nox/
+
+# ─────────────────────────────────────────
+# LAMBDA — Packaging
+# ─────────────────────────────────────────
+*.zip
+agent/package/
+agent/.package/
+agent/deploy_package.zip
+lambda_build/
+
+# ─────────────────────────────────────────
+# AWS — JAMAIS committer
+# ─────────────────────────────────────────
 .aws/
+*.pem
+*.key
+*.p12
+*.pfx
+credentials
+**/secrets.json
+**/secrets.yaml
+**/secrets.yml
 
-# IDE
+# ─────────────────────────────────────────
+# IDE / Éditeurs
+# ─────────────────────────────────────────
 .vscode/
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/launch.json
 .idea/
 *.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+.project
+.classpath
+.settings/
+*.code-workspace
 
-# Lambda ZIP
-*.zip
+# ─────────────────────────────────────────
+# OS — Fichiers système
+# ─────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+.directory
+
+# ─────────────────────────────────────────
+# LOGS
+# ─────────────────────────────────────────
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ─────────────────────────────────────────
+# DOCS / TEMP
+# ─────────────────────────────────────────
+*.tmp
+*.bak
+*.swp
+*.orig
+*.patch
+*.diff
+
+# ─────────────────────────────────────────
+# SÉCURITÉ — Secrets potentiels
+# ─────────────────────────────────────────
+# Bloquer les fichiers pouvant contenir des secrets
+# même s'ils ne sont pas dans un dossier .aws/
+**/config.json
+!agent/config.py
+**/.env.local
+**/.env.production
+**/.env.staging
 </file>
 
 <file path="README.md">

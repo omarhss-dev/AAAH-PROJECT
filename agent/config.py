@@ -1,0 +1,37 @@
+"""
+Configuration centralisée de l'Agent AAAH
+"""
+import os
+
+# AWS
+AWS_REGION = os.getenv("AWS_REGION", "eu-west-1")
+PROJECT_NAME = os.getenv("PROJECT_NAME", "aaah")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "poc")
+
+# DynamoDB
+DYNAMODB_TABLE_NAME = f"{PROJECT_NAME}-{ENVIRONMENT}-cooldown-locks"
+
+# Cooldown durations en secondes
+COOLDOWN_DURATIONS = {
+    "scale-out": 600,      # 10 minutes après un scale out
+    "restart-ssm": 300,    # 5 minutes après un restart
+    "rollback": 900,       # 15 minutes après un rollback
+}
+
+# Bedrock
+BEDROCK_MODEL_ID = os.getenv(
+    "BEDROCK_MODEL_ID", 
+    "anthropic.claude-3-sonnet-20240229-v1:0"
+)
+BEDROCK_MAX_TOKENS = int(os.getenv("BEDROCK_MAX_TOKENS", "2000"))
+
+# ASG
+ASG_NAME = os.getenv("ASG_NAME", "aaah-poc-asg")
+
+# Whitelist stricte des actions autorisées
+ALLOWED_ACTIONS = [
+    "scale_out",
+    "restart_service", 
+    "rollback_deployment",
+    "no_action",  # L'IA peut décider de ne rien faire
+]
