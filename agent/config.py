@@ -19,6 +19,17 @@ ALARM_TO_ACTION = {
 # DynamoDB
 DYNAMODB_TABLE_NAME = f"{PROJECT_NAME}-{ENVIRONMENT}-cooldown-locks"
 
+# SSM Automation — Runbooks (voir terraform/modules/ssm)
+SSM_RESTART_DOCUMENT = os.getenv(
+    "SSM_RESTART_DOCUMENT", f"{PROJECT_NAME}-{ENVIRONMENT}-restart-service"
+)
+SSM_CPU_DIAGNOSTIC_DOCUMENT = os.getenv(
+    "SSM_CPU_DIAGNOSTIC_DOCUMENT", f"{PROJECT_NAME}-{ENVIRONMENT}-cpu-diagnostic"
+)
+SSM_ERROR_DIAGNOSTIC_DOCUMENT = os.getenv(
+    "SSM_ERROR_DIAGNOSTIC_DOCUMENT", f"{PROJECT_NAME}-{ENVIRONMENT}-error-diagnostic"
+)
+
 # Cooldown durations en secondes
 COOLDOWN_DURATIONS = {
     "scale-out": 600,      # 10 minutes après un scale out

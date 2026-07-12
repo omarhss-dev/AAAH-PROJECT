@@ -48,7 +48,7 @@ resource "aws_lb" "app" {
   security_groups    = [aws_security_group.alb.id]
   subnets            = var.public_subnet_ids
 
-  enable_deletion_protection = false  # OK pour un PoC, jamais en prod
+  enable_deletion_protection = false # OK pour un PoC, jamais en prod
 
   tags = {
     Name = "${local.name_prefix}-alb"
@@ -71,13 +71,13 @@ resource "aws_lb_target_group" "app" {
     path                = "/health"
     protocol            = "HTTP"
     healthy_threshold   = 2
-    unhealthy_threshold = 2   # 2 échecs consécutifs → unhealthy
+    unhealthy_threshold = 2 # 2 échecs consécutifs → unhealthy
     timeout             = 5
-    interval            = 15  # vérifie toutes les 15s
+    interval            = 15 # vérifie toutes les 15s
     matcher             = "200"
   }
 
-  deregistration_delay = 30  # accélère le PoC (défaut 300s)
+  deregistration_delay = 30 # accélère le PoC (défaut 300s)
 
   tags = {
     Name = "${local.name_prefix}-tg"
@@ -99,10 +99,10 @@ resource "aws_lb_listener" "app" {
 # AUTO SCALING GROUP
 # ─────────────────────────────────────────
 resource "aws_autoscaling_group" "app" {
-  name                = "${local.name_prefix}-asg"
-  vpc_zone_identifier = var.public_subnet_ids
-  target_group_arns   = [aws_lb_target_group.app.arn]
-  health_check_type    = "ELB"  # Utilise le health check ALB, pas juste EC2 status
+  name                      = "${local.name_prefix}-asg"
+  vpc_zone_identifier       = var.public_subnet_ids
+  target_group_arns         = [aws_lb_target_group.app.arn]
+  health_check_type         = "ELB" # Utilise le health check ALB, pas juste EC2 status
   health_check_grace_period = 60
 
   min_size         = var.min_size
@@ -125,7 +125,7 @@ resource "aws_autoscaling_group" "app" {
   tag {
     key                 = "Project"
     value               = var.project_name
-    propagate_at_launch = true  # Requis pour les conditions IAM (ResourceTag)
+    propagate_at_launch = true # Requis pour les conditions IAM (ResourceTag)
   }
 
   # Politique de mise à jour : remplace les instances une à une

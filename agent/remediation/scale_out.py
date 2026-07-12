@@ -5,7 +5,8 @@ Cas d'usage: CPU > 80% pendant 5 minutes
 import logging
 import boto3
 from botocore.exceptions import ClientError
-from agent.config import AWS_REGION
+from agent.config import AWS_REGION, SSM_CPU_DIAGNOSTIC_DOCUMENT
+from agent.remediation.instance_lookup import get_running_instance_ids
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +14,30 @@ logger = logging.getLogger(__name__)
 class ScaleOutRemediation:
     def __init__(self, region: str = AWS_REGION):
         self.asg_client = boto3.client("autoscaling", region_name=region)
+        self.ssm_client = boto3.client("ssm", region_name=region)
+        self.ec2_client = boto3.client("ec2", region_name=region)
+
+    def _trigger_cpu_diagnostic(self, asg_name: str) -> None:
+        """
+        Déclenche le runbook de diagnostic CPU en best-effort (fire-and-forget).
+        Ne doit jamais bloquer ni faire échouer le scale-out réel : la capture
+        de contexte RCA est secondaire par rapport à la remédiation immédiate.
+        """
+        try:
+            instances = get_running_instance_ids(self.ec2_client, asg_name)
+            if not instances:
+                return
+
+            response = self.ssm_client.start_automation_execution(
+                DocumentName=SSM_CPU_DIAGNOSTIC_DOCUMENT,
+                Parameters={"InstanceIds": instances}
+            )
+            logger.info(
+                f"🩺 CPU diagnostic runbook started: "
+                f"{response['AutomationExecutionId']}"
+            )
+        except ClientError as e:
+            logger.warning(f"CPU diagnostic runbook failed to start (non-blocking): {e}")
 
     def execute(self, asg_name: str, scale_by: int = 1) -> dict:
         """
@@ -26,6 +51,9 @@ class ScaleOutRemediation:
             dict: Résultat de l'action
         """
         logger.info(f"📈 Scaling out ASG '{asg_name}' by {scale_by} instance(s)")
+
+        # Capture de contexte RCA en parallèle, non-bloquant
+        self._trigger_cpu_diagnostic(asg_name)
 
         try:
             # Récupérer la capacité actuelle

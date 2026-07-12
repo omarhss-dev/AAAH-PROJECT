@@ -10,7 +10,7 @@ resource "aws_cloudwatch_metric_alarm" "cpu_high" {
   alarm_name          = "${var.project_name}-cpu-high"
   alarm_description   = "CPU > 80% pendant 5 min — declenche Scale Out"
   comparison_operator = "GreaterThanThreshold"
-  evaluation_periods  = 5          # 5 periodes de 60s = 5 minutes
+  evaluation_periods  = 5 # 5 periodes de 60s = 5 minutes
   threshold           = 80
   treat_missing_data  = "notBreaching"
 
@@ -47,7 +47,7 @@ resource "aws_cloudwatch_metric_alarm" "service_down" {
   alarm_name          = "${var.project_name}-service-down"
   alarm_description   = "UnHealthyHostCount >= 1 pendant 2 min — declenche Restart SSM"
   comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 2          # 2 periodes de 60s = 2 minutes
+  evaluation_periods  = 2 # 2 periodes de 60s = 2 minutes
   threshold           = 1
   treat_missing_data  = "notBreaching"
 
@@ -86,7 +86,7 @@ resource "aws_cloudwatch_metric_alarm" "high_error_rate" {
   alarm_name          = "${var.project_name}-high-error-rate"
   alarm_description   = "Taux d'erreur 5xx > 5% — declenche Rollback"
   comparison_operator = "GreaterThanThreshold"
-  evaluation_periods  = 2          # 2 periodes de 60s = 2 minutes
+  evaluation_periods  = 2 # 2 periodes de 60s = 2 minutes
   threshold           = 5
   treat_missing_data  = "notBreaching"
 

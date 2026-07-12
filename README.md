@@ -10,7 +10,7 @@ Agent DevOps autonome pour infrastructure auto-réparatrice sur AWS.
 - **Agent IA** : Python 3.11 · LangChain · Boto3
 - **LLM** : AWS Bedrock (Claude 3 Sonnet)
 - **Monitoring** : CloudWatch · CloudTrail
-- **Remédiation** : SSM Run Command · Auto Scaling API
+- **Remédiation** : SSM Automation Runbooks · Auto Scaling API
 - **Notification** : Slack Webhook · Jira API
 
 ## Prérequis
@@ -51,12 +51,20 @@ terraform output
 | cloudwatch | Alarmes CPU + Error Rate | 🔄 Semaine 2 |
 | dynamodb | Table cooldown-locks | 🔄 Semaine 2 |
 | lambda | Fonction orchestrateur | 🔄 Semaine 3 |
+| ssm | Runbooks Automation (restart/diagnostic) | ✅ |
 
 ## Cas d'usage implémentés
 
-- [ ] **CPU High** → Scale Out Auto Scaling Group
-- [ ] **Service Down** → Restart via SSM
-- [ ] **High Error Rate** → Rollback déploiement
+- [x] **CPU High** → Scale Out Auto Scaling Group + runbook SSM de diagnostic CPU (non-bloquant)
+- [x] **Service Down** → Runbook SSM Automation `restart-service` (diagnostic → restart → vérification santé)
+- [x] **High Error Rate** → Runbook SSM Automation `error-diagnostic` (capture erreurs → mitigation) + log d'audit CloudWatch
+
+Les 3 runbooks sont invocables par l'agent IA ou manuellement par un SRE :
+```bash
+aws ssm start-automation-execution \
+  --document-name <sortie terraform ssm_restart_service_runbook> \
+  --parameters InstanceIds=i-0123456789abcdef0
+```
 
 ## Structure du projet
 

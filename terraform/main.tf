@@ -75,15 +75,15 @@ module "ec2" {
 module "asg" {
   source = "./modules/asg"
 
-  project_name             = var.project_name
-  environment              = var.environment
-  vpc_id                   = module.vpc.vpc_id
-  public_subnet_ids        = module.vpc.public_subnet_ids
-  launch_template_id       = module.ec2.launch_template_id
-  launch_template_version  = module.ec2.launch_template_latest_version
-  min_size                 = var.asg_min_size
-  max_size                 = var.asg_max_size
-  desired_capacity         = var.asg_desired_capacity
+  project_name            = var.project_name
+  environment             = var.environment
+  vpc_id                  = module.vpc.vpc_id
+  public_subnet_ids       = module.vpc.public_subnet_ids
+  launch_template_id      = module.ec2.launch_template_id
+  launch_template_version = module.ec2.launch_template_latest_version
+  min_size                = var.asg_min_size
+  max_size                = var.asg_max_size
+  desired_capacity        = var.asg_desired_capacity
 }
 
 
@@ -116,28 +116,41 @@ module "cloudwatch" {
 # Module DynamoDB (Cooldown Lock)
 # ============================================
 module "dynamodb" {
-  source       = "./modules/dynamodb"
-  project_name = var.project_name
-  environment  = var.environment
+  source        = "./modules/dynamodb"
+  project_name  = var.project_name
+  environment   = var.environment
   sns_topic_arn = module.sns.topic_arn
+}
+
+# ============================================
+# Module SSM (Runbooks Automation)
+# ============================================
+module "ssm" {
+  source              = "./modules/ssm"
+  project_name        = var.project_name
+  environment         = var.environment
+  automation_role_arn = module.iam.ssm_automation_role_arn
 }
 
 # ============================================
 # Module Lambda (Agent IA)
 # ============================================
 module "lambda" {
-  source             = "./modules/lambda"
-  project_name       = var.project_name
-  environment        = var.environment
-  aws_region         = var.aws_region
-  agent_source_dir   = "${path.module}/../agent"
-  lambda_role_arn    = module.iam.lambda_role_arn
-  sns_topic_arn      = module.sns.topic_arn
-  asg_name           = module.asg.asg_name
-  alb_arn_suffix     = module.asg.alb_arn_suffix
-  tg_arn_suffix      = module.asg.target_group_arn_suffix
-  dynamodb_table_name = module.dynamodb.table_name
-  bedrock_model_id   = "anthropic.claude-3-sonnet-20240229-v1:0"
+  source                        = "./modules/lambda"
+  project_name                  = var.project_name
+  environment                   = var.environment
+  aws_region                    = var.aws_region
+  agent_source_dir              = "${path.module}/../agent"
+  lambda_role_arn               = module.iam.lambda_role_arn
+  sns_topic_arn                 = module.sns.topic_arn
+  asg_name                      = module.asg.asg_name
+  alb_arn_suffix                = module.asg.alb_arn_suffix
+  tg_arn_suffix                 = module.asg.target_group_arn_suffix
+  dynamodb_table_name           = module.dynamodb.table_name
+  bedrock_model_id              = "anthropic.claude-3-sonnet-20240229-v1:0"
+  ssm_restart_document          = module.ssm.restart_service_document_name
+  ssm_cpu_diagnostic_document   = module.ssm.cpu_diagnostic_document_name
+  ssm_error_diagnostic_document = module.ssm.error_diagnostic_document_name
 }
 # ─────────────────────────────────────────
 # DATA SOURCES

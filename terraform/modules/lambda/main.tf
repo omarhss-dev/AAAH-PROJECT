@@ -12,7 +12,7 @@ locals {
 data "archive_file" "agent" {
   type        = "zip"
   output_path = "${path.module}/agent.zip"
-  
+
   # Exclure les fichiers de test et les artefacts
   excludes = [
     "tests/",
@@ -31,37 +31,40 @@ data "archive_file" "agent" {
 # ─────────────────────────────────────────
 resource "aws_lambda_function" "agent" {
   function_name = "${local.name_prefix}-aiops-agent"
-  
+
   filename         = data.archive_file.agent.output_path
   source_code_hash = data.archive_file.agent.output_base64sha256
-  
+
   handler = "lambda_handler.lambda_handler"
   runtime = "python3.11"
-  
+
   role = var.lambda_role_arn
-  
+
   # 5 minutes max : Bedrock + SSM peuvent être lents
   timeout = 300
-  
+
   # 512 MB : suffisant pour le parsing JSON et l'appel Bedrock
   memory_size = 512
-  
+
   # Variables d'environnement — injectées depuis les autres modules
   environment {
     variables = {
-      PROJECT_NAME            = var.project_name
-      ENVIRONMENT             = var.environment
-      ASG_NAME                = var.asg_name
-      ALB_ARN_SUFFIX          = var.alb_arn_suffix
-      TG_ARN_SUFFIX           = var.tg_arn_suffix
-      DYNAMODB_TABLE_NAME     = var.dynamodb_table_name
-      BEDROCK_MODEL_ID        = var.bedrock_model_id
-      BEDROCK_MAX_TOKENS      = "2000"
-      SLACK_WEBHOOK_SECRET    = "${local.name_prefix}/slack-webhook"
-      LOG_LEVEL               = "INFO"
+      PROJECT_NAME                  = var.project_name
+      ENVIRONMENT                   = var.environment
+      ASG_NAME                      = var.asg_name
+      ALB_ARN_SUFFIX                = var.alb_arn_suffix
+      TG_ARN_SUFFIX                 = var.tg_arn_suffix
+      DYNAMODB_TABLE_NAME           = var.dynamodb_table_name
+      BEDROCK_MODEL_ID              = var.bedrock_model_id
+      BEDROCK_MAX_TOKENS            = "2000"
+      SLACK_WEBHOOK_SECRET          = "${local.name_prefix}/slack-webhook"
+      LOG_LEVEL                     = "INFO"
+      SSM_RESTART_DOCUMENT          = var.ssm_restart_document
+      SSM_CPU_DIAGNOSTIC_DOCUMENT   = var.ssm_cpu_diagnostic_document
+      SSM_ERROR_DIAGNOSTIC_DOCUMENT = var.ssm_error_diagnostic_document
     }
   }
-  
+
   # Tags
   tags = {
     Name    = "${local.name_prefix}-aiops-agent"
@@ -74,8 +77,8 @@ resource "aws_lambda_function" "agent" {
 # ─────────────────────────────────────────
 resource "aws_cloudwatch_log_group" "lambda" {
   name              = "/aws/lambda/${aws_lambda_function.agent.function_name}"
-  retention_in_days = 14  # Garder 14 jours pour le debug du PoC
-  
+  retention_in_days = 14 # Garder 14 jours pour le debug du PoC
+
   tags = {
     Name    = "${local.name_prefix}-lambda-logs"
     Project = var.project_name

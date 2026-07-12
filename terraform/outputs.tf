@@ -75,6 +75,23 @@ output "dynamodb_cooldown_table_name" {
   value       = module.dynamodb.table_name
 }
 
+# SSM Runbooks — invocables par l'agent IA ou manuellement par un SRE :
+# aws ssm start-automation-execution --document-name <nom> --parameters InstanceIds=<id>
+output "ssm_restart_service_runbook" {
+  description = "Nom du runbook SSM Automation — restart service (cas Service Down)"
+  value       = module.ssm.restart_service_document_name
+}
+
+output "ssm_cpu_diagnostic_runbook" {
+  description = "Nom du runbook SSM Automation — diagnostic CPU (cas CPU High)"
+  value       = module.ssm.cpu_diagnostic_document_name
+}
+
+output "ssm_error_diagnostic_runbook" {
+  description = "Nom du runbook SSM Automation — diagnostic + mitigation erreurs (cas High Error Rate)"
+  value       = module.ssm.error_diagnostic_document_name
+}
+
 
 
 

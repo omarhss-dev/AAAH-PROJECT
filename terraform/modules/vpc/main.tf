@@ -13,7 +13,7 @@ locals {
 # ─────────────────────────────────────────
 resource "aws_vpc" "main" {
   cidr_block           = var.vpc_cidr
-  enable_dns_hostnames = true  # Requis pour SSM et Bedrock endpoints
+  enable_dns_hostnames = true # Requis pour SSM et Bedrock endpoints
   enable_dns_support   = true
 
   tags = {
@@ -41,7 +41,7 @@ resource "aws_subnet" "public" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = var.public_subnets[count.index]
   availability_zone       = var.availability_zones[count.index]
-  map_public_ip_on_launch = true  # Les EC2 reçoivent une IP publique
+  map_public_ip_on_launch = true # Les EC2 reçoivent une IP publique
 
   tags = {
     Name = "${local.name_prefix}-public-subnet-${count.index + 1}"
@@ -84,7 +84,7 @@ resource "aws_eip" "nat" {
 # ─────────────────────────────────────────
 resource "aws_nat_gateway" "main" {
   allocation_id = aws_eip.nat.id
-  subnet_id     = aws_subnet.public[0].id  # NAT Gateway dans le premier subnet public
+  subnet_id     = aws_subnet.public[0].id # NAT Gateway dans le premier subnet public
 
   tags = {
     Name = "${local.name_prefix}-nat-gw"

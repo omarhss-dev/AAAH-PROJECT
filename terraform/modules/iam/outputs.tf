@@ -27,3 +27,8 @@ output "ec2_instance_profile_arn" {
   description = "ARN du Instance Profile EC2"
   value       = aws_iam_instance_profile.ec2_ssm.arn
 }
+
+output "ssm_automation_role_arn" {
+  description = "ARN du rôle assumé par SSM pour exécuter les runbooks Automation"
+  value       = aws_iam_role.ssm_automation.arn
+}

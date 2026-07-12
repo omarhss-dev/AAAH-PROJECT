@@ -51,3 +51,18 @@ variable "bedrock_model_id" {
   type        = string
   default     = "anthropic.claude-3-sonnet-20240229-v1:0"
 }
+
+variable "ssm_restart_document" {
+  description = "Nom du runbook SSM Automation — restart service (depuis le module SSM)"
+  type        = string
+}
+
+variable "ssm_cpu_diagnostic_document" {
+  description = "Nom du runbook SSM Automation — diagnostic CPU (depuis le module SSM)"
+  type        = string
+}
+
+variable "ssm_error_diagnostic_document" {
+  description = "Nom du runbook SSM Automation — diagnostic + mitigation erreurs (depuis le module SSM)"
+  type        = string
+}

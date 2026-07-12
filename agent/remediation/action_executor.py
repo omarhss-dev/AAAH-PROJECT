@@ -95,13 +95,15 @@ class ActionExecutor:
         diagnostic: dict,
         context: dict
     ) -> dict:
-        """Simule un rollback de déploiement."""
+        """Capture les erreurs et applique une mitigation via runbook SSM."""
         # Extraire les métriques d'erreur du contexte
         alb_metrics = context.get("alb_metrics", {})
         error_rate = alb_metrics.get("error_rate", 0.0)
         error_count = alb_metrics.get("5xx_count", 0)
-        
+
+        asg_name = incident.get("resource_id", ASG_NAME)
+
         # L'ALB ARN suffix n'est pas dans l'incident, on le passe vide
         alb_arn_suffix = ""
-        
-        return self.rollback.execute(alb_arn_suffix, error_rate, error_count)
+
+        return self.rollback.execute(asg_name, alb_arn_suffix, error_rate, error_count)

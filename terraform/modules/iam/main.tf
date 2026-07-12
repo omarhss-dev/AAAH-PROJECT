@@ -111,7 +111,7 @@ data "aws_iam_policy_document" "cloudwatch_access" {
       "cloudwatch:GetMetricData",
       "cloudwatch:GetMetricStatistics",
       "cloudwatch:DescribeAlarms",
-      "cloudwatch:SetAlarmState"  # Pour reset l'alarme après remédiation
+      "cloudwatch:SetAlarmState" # Pour reset l'alarme après remédiation
     ]
 
     resources = ["*"]
@@ -151,6 +151,25 @@ data "aws_iam_policy_document" "ssm_access" {
       variable = "aws:ResourceTag/Project"
       values   = [var.project_name]
     }
+  }
+
+  # Exécution des runbooks SSM Automation (StartAutomationExecution ne
+  # supporte pas les conditions sur les tags de ressource : le scoping se
+  # fait via le pattern d'ARN restreint au projet)
+  statement {
+    sid    = "SSMAutomationExecution"
+    effect = "Allow"
+
+    actions = [
+      "ssm:StartAutomationExecution",
+      "ssm:GetAutomationExecution",
+      "ssm:StopAutomationExecution"
+    ]
+
+    resources = [
+      "arn:aws:ssm:${var.aws_region}:${var.account_id}:automation-definition/${local.name_prefix}-*:*",
+      "arn:aws:ssm:${var.aws_region}:${var.account_id}:automation-execution/*"
+    ]
   }
 }
 
@@ -354,4 +373,72 @@ resource "aws_iam_instance_profile" "ec2_ssm" {
   tags = {
     Name = "${local.name_prefix}-ec2-instance-profile"
   }
+}
+
+# ═══════════════════════════════════════════════════════
+# RÔLE SSM AUTOMATION — Exécution des runbooks (Restart/CPU/Error)
+# Rôle assumé par le service SSM lui-même pendant l'exécution d'un
+# document Automation (paramètre AutomationAssumeRole des runbooks).
+# ═══════════════════════════════════════════════════════
+
+data "aws_iam_policy_document" "ssm_automation_assume_role" {
+  statement {
+    effect  = "Allow"
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ssm.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ssm_automation" {
+  name               = "${local.name_prefix}-ssm-automation-role"
+  assume_role_policy = data.aws_iam_policy_document.ssm_automation_assume_role.json
+  description        = "Role assume par SSM pour executer les runbooks Automation AAAH"
+
+  tags = {
+    Name = "${local.name_prefix}-ssm-automation-role"
+  }
+}
+
+# Réutilise la policy ssm_access existante (SendCommand + Automation),
+# déjà scopée aux instances/documents du projet — pas de doc dupliqué.
+resource "aws_iam_role_policy_attachment" "ssm_automation_ssm_access" {
+  role       = aws_iam_role.ssm_automation.name
+  policy_arn = aws_iam_policy.ssm_access.arn
+}
+
+# ─────────────────────────────────────────
+# POLICY 8 — PassRole (Lambda → rôle SSM Automation)
+# Requis pour que le Lambda puisse démarrer une exécution Automation
+# avec AutomationAssumeRole=ssm_automation.arn
+# ─────────────────────────────────────────
+data "aws_iam_policy_document" "ssm_automation_passrole" {
+  statement {
+    sid    = "PassRoleToSSMAutomation"
+    effect = "Allow"
+
+    actions = ["iam:PassRole"]
+
+    resources = [aws_iam_role.ssm_automation.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ssm.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_policy" "ssm_automation_passrole" {
+  name        = "${local.name_prefix}-ssm-automation-passrole"
+  description = "Autorise le Lambda a passer le role d'execution des runbooks SSM Automation"
+  policy      = data.aws_iam_policy_document.ssm_automation_passrole.json
+}
+
+resource "aws_iam_role_policy_attachment" "lambda_ssm_automation_passrole" {
+  role       = aws_iam_role.lambda_aiops.name
+  policy_arn = aws_iam_policy.ssm_automation_passrole.arn
 }

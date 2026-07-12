@@ -64,7 +64,7 @@ resource "aws_launch_template" "app" {
   }
 
   monitoring {
-    enabled = true  # Active les métriques CloudWatch détaillées (1 min)
+    enabled = true # Active les métriques CloudWatch détaillées (1 min)
   }
 
   user_data = local.user_data
