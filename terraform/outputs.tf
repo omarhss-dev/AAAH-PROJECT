@@ -92,6 +92,17 @@ output "ssm_error_diagnostic_runbook" {
   value       = module.ssm.error_diagnostic_document_name
 }
 
+output "ssm_last_good_lt_version_parameter" {
+  description = "Nom du paramètre SSM à mettre à jour après validation d'un déploiement sain (référence de rollback)"
+  value       = module.ssm.last_good_lt_version_parameter_name
+}
+
+# Dashboard opérateur — voir README pour l'avertissement PoC/no-auth
+output "dashboard_url" {
+  description = "URL du dashboard opérateur (actions, diagnostics, remédiations)"
+  value       = module.dashboard.dashboard_url
+}
+
 
 
 

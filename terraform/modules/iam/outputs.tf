@@ -32,3 +32,8 @@ output "ssm_automation_role_arn" {
   description = "ARN du rôle assumé par SSM pour exécuter les runbooks Automation"
   value       = aws_iam_role.ssm_automation.arn
 }
+
+output "dashboard_api_role_arn" {
+  description = "ARN du rôle IAM pour la Lambda dashboard_api"
+  value       = aws_iam_role.dashboard_api.arn
+}

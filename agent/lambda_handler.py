@@ -12,6 +12,7 @@ from agent.context.cloudwatch_collector import CloudWatchCollector
 from agent.ai.bedrock_client import BedrockClient
 from agent.remediation.action_executor import ActionExecutor
 from agent.notification.slack_notifier import SlackNotifier
+from agent.history.actions_history import record_action
 from agent.config import ALLOWED_ACTIONS, ASG_NAME
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,10 @@ def lambda_handler(event, context):
     """
     logger.info(f"🔔 Lambda invoked. RequestId: {context.aws_request_id}")
 
+    incident = None
+    diagnostic = None
+    action_result = None
+
     try:
         # 1. Parser l'événement SNS
         incident = parse_sns_event(event)
@@ -57,6 +62,7 @@ def lambda_handler(event, context):
             action_type=incident["action_type"]
         ):
             logger.info("⏳ Cooldown active — flapping prevented")
+            record_action(incident, None, None, "SKIPPED")
             return _response("SKIPPED", "Cooldown active - flapping prevented", incident)
 
         # 3. Collecter le contexte
@@ -144,11 +150,13 @@ def lambda_handler(event, context):
         }
 
         logger.info(f"✅ Processing complete")
+        record_action(incident, diagnostic, action_result, "SUCCESS")
         return _response("SUCCESS", result)
 
     except Exception as e:
         logger.error(f"❌ Fatal error: {str(e)}")
         logger.error(traceback.format_exc())
+        record_action(incident or {}, diagnostic, action_result, "ERROR")
         return _response("ERROR", {"error": str(e)})
 
 

@@ -12,3 +12,8 @@ output "error_diagnostic_document_name" {
   description = "Nom du runbook SSM Automation — diagnostic + mitigation erreurs (cas High Error Rate)"
   value       = aws_ssm_document.error_diagnostic.name
 }
+
+output "last_good_lt_version_parameter_name" {
+  description = "Nom du paramètre SSM référençant la dernière version de Launch Template validée comme saine"
+  value       = aws_ssm_parameter.last_good_lt_version.name
+}

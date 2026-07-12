@@ -215,3 +215,26 @@ resource "aws_ssm_document" "error_diagnostic" {
     UseCase = "rollback"
   }
 }
+
+# --------------------------------------------
+# Paramètre "last known good" — référence de rollback
+# Mis à jour manuellement/par CI après validation d'un déploiement sain :
+#   aws ssm put-parameter --name <ce nom> --value <version> --type String --overwrite
+# `ignore_changes` évite qu'un futur `terraform apply` n'écrase la valeur
+# mise à jour opérationnellement.
+# --------------------------------------------
+resource "aws_ssm_parameter" "last_good_lt_version" {
+  name        = "/aaah/${var.environment}/last_good_lt_version"
+  description = "Dernière version du Launch Template ASG validée comme saine — référence pour le rollback automatique"
+  type        = "String"
+  value       = var.initial_lt_version
+
+  tags = {
+    Name    = "${local.name_prefix}-last-good-lt-version"
+    Project = var.project_name
+  }
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}

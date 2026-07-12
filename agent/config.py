@@ -30,6 +30,17 @@ SSM_ERROR_DIAGNOSTIC_DOCUMENT = os.getenv(
     "SSM_ERROR_DIAGNOSTIC_DOCUMENT", f"{PROJECT_NAME}-{ENVIRONMENT}-error-diagnostic"
 )
 
+# Référence de rollback — dernière version de Launch Template validée saine
+# (mise à jour manuellement/CI via `aws ssm put-parameter --overwrite`)
+SSM_LAST_GOOD_LT_VERSION_PARAM = os.getenv(
+    "SSM_LAST_GOOD_LT_VERSION_PARAM", f"/aaah/{ENVIRONMENT}/last_good_lt_version"
+)
+
+# DynamoDB — Historique des actions (pour le dashboard opérateur)
+ACTIONS_HISTORY_TABLE_NAME = os.getenv(
+    "ACTIONS_HISTORY_TABLE_NAME", f"{PROJECT_NAME}-{ENVIRONMENT}-actions-history"
+)
+
 # Cooldown durations en secondes
 COOLDOWN_DURATIONS = {
     "scale-out": 600,      # 10 minutes après un scale out

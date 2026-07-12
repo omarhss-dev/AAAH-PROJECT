@@ -66,3 +66,8 @@ variable "ssm_error_diagnostic_document" {
   description = "Nom du runbook SSM Automation — diagnostic + mitigation erreurs (depuis le module SSM)"
   type        = string
 }
+
+variable "ssm_last_good_lt_version_param" {
+  description = "Nom du paramètre SSM référençant la version de Launch Template connue saine (depuis le module SSM)"
+  type        = string
+}

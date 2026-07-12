@@ -49,19 +49,20 @@ resource "aws_lambda_function" "agent" {
   # Variables d'environnement — injectées depuis les autres modules
   environment {
     variables = {
-      PROJECT_NAME                  = var.project_name
-      ENVIRONMENT                   = var.environment
-      ASG_NAME                      = var.asg_name
-      ALB_ARN_SUFFIX                = var.alb_arn_suffix
-      TG_ARN_SUFFIX                 = var.tg_arn_suffix
-      DYNAMODB_TABLE_NAME           = var.dynamodb_table_name
-      BEDROCK_MODEL_ID              = var.bedrock_model_id
-      BEDROCK_MAX_TOKENS            = "2000"
-      SLACK_WEBHOOK_SECRET          = "${local.name_prefix}/slack-webhook"
-      LOG_LEVEL                     = "INFO"
-      SSM_RESTART_DOCUMENT          = var.ssm_restart_document
-      SSM_CPU_DIAGNOSTIC_DOCUMENT   = var.ssm_cpu_diagnostic_document
-      SSM_ERROR_DIAGNOSTIC_DOCUMENT = var.ssm_error_diagnostic_document
+      PROJECT_NAME                   = var.project_name
+      ENVIRONMENT                    = var.environment
+      ASG_NAME                       = var.asg_name
+      ALB_ARN_SUFFIX                 = var.alb_arn_suffix
+      TG_ARN_SUFFIX                  = var.tg_arn_suffix
+      DYNAMODB_TABLE_NAME            = var.dynamodb_table_name
+      BEDROCK_MODEL_ID               = var.bedrock_model_id
+      BEDROCK_MAX_TOKENS             = "2000"
+      SLACK_WEBHOOK_SECRET           = "${local.name_prefix}/slack-webhook"
+      LOG_LEVEL                      = "INFO"
+      SSM_RESTART_DOCUMENT           = var.ssm_restart_document
+      SSM_CPU_DIAGNOSTIC_DOCUMENT    = var.ssm_cpu_diagnostic_document
+      SSM_ERROR_DIAGNOSTIC_DOCUMENT  = var.ssm_error_diagnostic_document
+      SSM_LAST_GOOD_LT_VERSION_PARAM = var.ssm_last_good_lt_version_param
     }
   }
 

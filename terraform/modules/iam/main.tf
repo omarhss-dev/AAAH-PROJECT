@@ -171,6 +171,20 @@ data "aws_iam_policy_document" "ssm_access" {
       "arn:aws:ssm:${var.aws_region}:${var.account_id}:automation-execution/*"
     ]
   }
+
+  # Lecture du paramètre "last known good" pour le rollback automatique
+  statement {
+    sid    = "SSMGetLastGoodVersionParameter"
+    effect = "Allow"
+
+    actions = [
+      "ssm:GetParameter"
+    ]
+
+    resources = [
+      "arn:aws:ssm:${var.aws_region}:${var.account_id}:parameter/aaah/${var.environment}/*"
+    ]
+  }
 }
 
 resource "aws_iam_policy" "ssm_access" {
@@ -180,7 +194,7 @@ resource "aws_iam_policy" "ssm_access" {
 }
 
 # ─────────────────────────────────────────
-# POLICY 4 — DynamoDB (Cooldown Lock)
+# POLICY 4 — DynamoDB (Cooldown Lock + Historique des actions)
 # ─────────────────────────────────────────
 data "aws_iam_policy_document" "dynamodb_access" {
   statement {
@@ -199,11 +213,26 @@ data "aws_iam_policy_document" "dynamodb_access" {
       "arn:aws:dynamodb:${var.aws_region}:${var.account_id}:table/${local.name_prefix}-cooldown-locks"
     ]
   }
+
+  # Écriture de l'historique des actions (pour le dashboard opérateur) —
+  # écriture uniquement, la Lambda orchestrateur ne lit jamais cette table
+  statement {
+    sid    = "DynamoDBActionsHistoryWrite"
+    effect = "Allow"
+
+    actions = [
+      "dynamodb:PutItem"
+    ]
+
+    resources = [
+      "arn:aws:dynamodb:${var.aws_region}:${var.account_id}:table/${local.name_prefix}-actions-history"
+    ]
+  }
 }
 
 resource "aws_iam_policy" "dynamodb_access" {
   name        = "${local.name_prefix}-dynamodb-access"
-  description = "Acces DynamoDB restreint a la table cooldownlocks"
+  description = "Acces DynamoDB restreint aux tables cooldown-locks et actions-history"
   policy      = data.aws_iam_policy_document.dynamodb_access.json
 }
 
@@ -219,6 +248,27 @@ data "aws_iam_policy_document" "autoscaling_access" {
       "autoscaling:SetDesiredCapacity",
       "autoscaling:DescribeAutoScalingGroups",
       "autoscaling:DescribeScalingActivities"
+    ]
+
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "autoscaling:ResourceTag/Project"
+      values   = [var.project_name]
+    }
+  }
+
+  # Rollback automatique : repointer l'ASG sur une version antérieure du
+  # Launch Template et déclencher le remplacement rolling des instances
+  statement {
+    sid    = "ASGRollback"
+    effect = "Allow"
+
+    actions = [
+      "autoscaling:UpdateAutoScalingGroup",
+      "autoscaling:StartInstanceRefresh",
+      "autoscaling:DescribeInstanceRefreshes"
     ]
 
     resources = ["*"]
@@ -441,4 +491,49 @@ resource "aws_iam_policy" "ssm_automation_passrole" {
 resource "aws_iam_role_policy_attachment" "lambda_ssm_automation_passrole" {
   role       = aws_iam_role.lambda_aiops.name
   policy_arn = aws_iam_policy.ssm_automation_passrole.arn
+}
+
+# ═══════════════════════════════════════════════════════
+# RÔLE DASHBOARD API — Lambda de lecture seule (historique des actions)
+# ═══════════════════════════════════════════════════════
+
+resource "aws_iam_role" "dashboard_api" {
+  name               = "${local.name_prefix}-dashboard-api-role"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume_role.json
+  description        = "Role IAM pour la Lambda de lecture du dashboard operateur AAAH"
+
+  tags = {
+    Name = "${local.name_prefix}-dashboard-api-role"
+  }
+}
+
+data "aws_iam_policy_document" "dashboard_api_dynamodb_read" {
+  statement {
+    sid    = "DynamoDBActionsHistoryRead"
+    effect = "Allow"
+
+    actions = [
+      "dynamodb:Query"
+    ]
+
+    resources = [
+      "arn:aws:dynamodb:${var.aws_region}:${var.account_id}:table/${local.name_prefix}-actions-history"
+    ]
+  }
+}
+
+resource "aws_iam_policy" "dashboard_api_dynamodb_read" {
+  name        = "${local.name_prefix}-dashboard-api-dynamodb-read"
+  description = "Lecture seule de la table actions-history pour le dashboard operateur"
+  policy      = data.aws_iam_policy_document.dashboard_api_dynamodb_read.json
+}
+
+resource "aws_iam_role_policy_attachment" "dashboard_api_dynamodb_read" {
+  role       = aws_iam_role.dashboard_api.name
+  policy_arn = aws_iam_policy.dashboard_api_dynamodb_read.arn
+}
+
+resource "aws_iam_role_policy_attachment" "dashboard_api_logs" {
+  role       = aws_iam_role.dashboard_api.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
